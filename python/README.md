@@ -16,7 +16,7 @@ Double-click `run-local.bat`, or run:
 py -3 -m local_share_backup.main
 ```
 
-The app supports job creation, editing and deletion; daily Windows Task Scheduler runs; full timestamped snapshots; live copy progress; pause, resume and stop; run history; and detailed logs. The dashboard and work pages use tighter spacing for smaller windows. The main and backup progress windows can be minimized while a backup continues in the background. File-level checkpoints let the app resume an interrupted snapshot on the next launch; already copied files are checked against the source and skipped. Logs are saved in the installed app folder's `Logs\\YYYY\\MM\\` directory as daily `backup-YYYY-MM-DD.log` files.
+The app supports job creation, editing and deletion; daily Windows Task Scheduler runs; full timestamped snapshots; live copy progress; pause, resume and stop; run history; and detailed logs. The dashboard and work pages use tighter spacing for smaller windows. The main and backup progress windows can be minimized while a backup continues in the background. Every run is recorded when it starts. Select an interrupted run in History and choose `이어서 실행`; completed files that still match their source are skipped. Logs are saved in the installed app folder's `Logs\\YYYY\\MM\\` directory as daily `backup-YYYY-MM-DD.log` files.
 
 The Python and C# versions keep separate settings and history in their own installation folders.
 

@@ -10,7 +10,7 @@ import time as time_module
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .models import BackupJob, BackupRun
 from .storage import BackupDataStore, BackupRunLogger
@@ -66,11 +66,23 @@ def run_backup(job: BackupJob, control: RunControl, report, resume_checkpoint: d
     copied_bytes = 0
     errors: list[str] = []
     snapshot_path = ""
+    total_files = None
+    store = BackupDataStore()
+    last_saved_at = time_module.monotonic()
+    progress_pending = False
+
+    def save_progress(force: bool = False) -> None:
+        nonlocal last_saved_at, progress_pending
+        now = time_module.monotonic()
+        if progress_pending and (force or now - last_saved_at >= 1):
+            store.save_checkpoint_progress(str(run_id), copied_files, len(errors), copied_bytes)
+            last_saved_at = now
+            progress_pending = False
     try:
         logger = BackupRunLogger(str(job.id), started_at)
     except OSError as exception:
         return BackupRun(
-            id=uuid4(), job_id=job.id, started_at=started_at, finished_at=datetime.now(),
+            id=run_id, job_id=job.id, started_at=started_at, finished_at=datetime.now(),
             snapshot_path="", status="Failed", failed_files=1,
             errors=[f"상세 로그를 만들지 못했습니다: {exception}"],
         )
@@ -82,7 +94,8 @@ def run_backup(job: BackupJob, control: RunControl, report, resume_checkpoint: d
         if not os.path.isdir(_io_path(source)):
             raise NotADirectoryError(f"원본 폴더가 아닙니다: {source}")
 
-        if resume_checkpoint:
+        has_saved_snapshot = bool(resume_checkpoint and resume_checkpoint.get("snapshot_path"))
+        if has_saved_snapshot:
             if str(job.id) != resume_checkpoint["job_id"]:
                 raise ValueError("저장된 이어하기 정보와 백업 작업이 일치하지 않습니다.")
             snapshot = Path(resume_checkpoint["snapshot_path"])
@@ -104,7 +117,7 @@ def run_backup(job: BackupJob, control: RunControl, report, resume_checkpoint: d
         snapshot_path = str(snapshot)
         logger.write("INFO", f"백업 폴더: {snapshot}")
 
-        if not resume_checkpoint:
+        if not has_saved_snapshot:
             # Save the source manifest so a restarted app can continue this snapshot.
             directories, files = _enumerate_source(source, errors, control)
             total_bytes = _get_total_bytes(files, errors)
@@ -119,29 +132,31 @@ def run_backup(job: BackupJob, control: RunControl, report, resume_checkpoint: d
                 "total_bytes": total_bytes,
                 "scan_errors": errors.copy(),
             }
-        BackupDataStore().save_checkpoint(resume_checkpoint)
+            store.save_checkpoint(resume_checkpoint)
+        total_files = len(files)
         for error in errors:
             logger.write("WARN", error)
         report({"phase": "scan", "files": len(files), "bytes": total_bytes, "errors": len(errors)})
-        for directory in directories:
-            control.checkpoint()
-            target_directory = snapshot / directory.relative_to(source)
-            os.makedirs(_io_path(target_directory), exist_ok=True)
-
+        prepared_directories = {snapshot}
         for index, source_file in enumerate(files):
             control.checkpoint()
             relative_path = source_file.relative_to(source)
             target_file = snapshot / relative_path
-            os.makedirs(_io_path(target_file.parent), exist_ok=True)
-            if _is_completed_copy(source_file, target_file):
+            existing_bytes = _completed_copy_size(source_file, target_file) if has_saved_snapshot else None
+            if existing_bytes is not None:
                 copied_files += 1
-                copied_bytes += os.stat(_io_path(source_file)).st_size
+                copied_bytes += existing_bytes
+                progress_pending = True
+                save_progress()
                 report({
                     "phase": "file_done", "file": str(relative_path), "completed_files": index + 1,
                     "total_files": len(files), "copied_bytes": copied_bytes, "total_bytes": total_bytes,
                     "failed_files": len(errors), "success": True, "resumed": True,
                 })
                 continue
+            if target_file.parent not in prepared_directories:
+                os.makedirs(_io_path(target_file.parent), exist_ok=True)
+                prepared_directories.add(target_file.parent)
             logger.write("INFO", f"파일 복사 시작: {relative_path}")
             copied = False
             for attempt in range(1, RETRY_COUNT + 1):
@@ -187,13 +202,26 @@ def run_backup(job: BackupJob, control: RunControl, report, resume_checkpoint: d
                 "total_files": len(files), "copied_bytes": copied_bytes, "total_bytes": total_bytes,
                 "failed_files": len(errors), "success": copied,
             })
+            progress_pending = True
+            save_progress()
+
+        # Preserve empty source folders without making copies wait for an upfront directory pass.
+        for directory in directories:
+            control.checkpoint()
+            target_directory = snapshot / directory.relative_to(source)
+            if target_directory not in prepared_directories:
+                os.makedirs(_io_path(target_directory), exist_ok=True)
 
         status = "CompletedWithErrors" if errors else "Completed"
         logger.write("WARN" if errors else "INFO", f"백업 종료: {status}, 성공 {copied_files:,}개, 실패 {len(errors):,}개")
         if status in {"Completed", "CompletedWithErrors"}:
-            BackupDataStore().delete_checkpoint(str(run_id))
+            store.delete_checkpoint(str(run_id))
     except BackupStopped:
         status = "Stopped"
+        try:
+            save_progress(force=True)
+        except OSError as exception:
+            errors.append(f"진행 기록 저장 실패: {exception}")
         logger.write("WARN", f"백업 중지: 성공 {copied_files:,}개, 실패 {len(errors):,}개")
     except Exception as exception:
         status = "Failed"
@@ -206,6 +234,7 @@ def run_backup(job: BackupJob, control: RunControl, report, resume_checkpoint: d
         id=run_id, job_id=job.id, started_at=started_at, finished_at=datetime.now(),
         snapshot_path=snapshot_path, status=status, copied_files=copied_files,
         failed_files=len(errors), copied_bytes=copied_bytes, errors=errors, log_path=str(logger.path),
+        total_files=total_files,
     )
 
 
@@ -289,17 +318,21 @@ def _get_total_bytes(files: list[Path], errors: list[str]) -> int:
     return total
 
 
-def _is_completed_copy(source: Path, target: Path) -> bool:
-    """Skip only atomically committed files that still match the source."""
+def _completed_copy_size(source: Path, target: Path) -> int | None:
+    """Return the size of a completed copy only when it still matches the source."""
     try:
-        source_info = os.stat(_io_path(source))
         target_info = os.stat(_io_path(target))
+        if not stat.S_ISREG(target_info.st_mode):
+            return None
+        source_info = os.stat(_io_path(source))
     except OSError:
-        return False
-    return (
+        return None
+    if (
         source_info.st_size == target_info.st_size
         and source_info.st_mtime_ns == target_info.st_mtime_ns
-    )
+    ):
+        return target_info.st_size
+    return None
 
 
 def _create_snapshot_folder(date_folder: Path, started_at: datetime) -> Path:

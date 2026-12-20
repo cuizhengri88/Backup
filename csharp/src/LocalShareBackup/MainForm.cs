@@ -26,6 +26,7 @@ public sealed class MainForm : Form
     public MainForm()
     {
         _data = _store.Load();
+        RestoreCheckpointRecords();
         Text = "로컬 백업 관리";
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? SystemIcons.Application;
         StartPosition = FormStartPosition.CenterScreen;
@@ -39,7 +40,43 @@ public sealed class MainForm : Form
 
         BuildShell();
         Navigate(AppPage.Dashboard);
-        Shown += (_, _) => ResumeInterruptedBackup();
+    }
+
+    private void RestoreCheckpointRecords()
+    {
+        var existingRunIds = _data.Runs.Select(run => run.Id).ToHashSet();
+        var restoredAny = false;
+        foreach (var checkpoint in _store.LoadCheckpoints())
+        {
+            var existingRun = _data.Runs.FirstOrDefault(run => run.Id == checkpoint.RunId);
+            if (existingRun is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(checkpoint.SnapshotPath) &&
+                    existingRun.SnapshotPath != checkpoint.SnapshotPath)
+                {
+                    _data.Runs[_data.Runs.IndexOf(existingRun)] = existingRun with
+                    {
+                        SnapshotPath = checkpoint.SnapshotPath,
+                        CopiedFiles = checkpoint.CopiedFiles,
+                        FailedFiles = checkpoint.FailedFiles,
+                        CopiedBytes = checkpoint.CopiedBytes
+                    };
+                    restoredAny = true;
+                }
+                continue;
+            }
+            if (_data.Jobs.All(job => job.Id != checkpoint.JobId))
+                continue;
+
+            _data.Runs.Add(new BackupRun(
+                checkpoint.RunId, checkpoint.JobId, checkpoint.StartedAt, null,
+                checkpoint.SnapshotPath, BackupRunStatus.Running,
+                checkpoint.CopiedFiles, checkpoint.FailedFiles, checkpoint.CopiedBytes, []));
+            existingRunIds.Add(checkpoint.RunId);
+            restoredAny = true;
+        }
+        if (restoredAny)
+            _store.Save(_data);
     }
 
     private void BuildShell()
@@ -455,7 +492,14 @@ public sealed class MainForm : Form
         open.Click += (_, _) => OpenSelectedSnapshot();
         var logs = CreateButton("상세 로그 보기", 138);
         logs.Click += (_, _) => OpenSelectedLog();
-        toolbar.Controls.AddRange([open, logs]);
+        var resume = CreateButton("이어서 실행", 112);
+        resume.Enabled = false;
+        resume.Click += (_, _) =>
+        {
+            if (_historyGrid?.CurrentRow?.Tag is BackupRun run)
+                ResumeRun(run);
+        };
+        toolbar.Controls.AddRange([open, logs, resume]);
         page.Controls.Add(toolbar, 0, 0);
 
         var card = CreateCard();
@@ -467,25 +511,115 @@ public sealed class MainForm : Form
         else
         {
             var grid = CreateGrid();
+            grid.RowTemplate.Height = 36;
+            grid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+            grid.GridColor = Palette.Border;
+            grid.AlternatingRowsDefaultCellStyle.BackColor = Palette.Canvas;
             grid.Columns.Add(CreateTextColumn("Started", "시작 시각", 18));
             grid.Columns.Add(CreateTextColumn("Job", "작업", 14));
-            grid.Columns.Add(CreateTextColumn("Status", "결과", 12));
-            grid.Columns.Add(CreateTextColumn("Files", "복사 파일", 10));
-            grid.Columns.Add(CreateTextColumn("Failures", "실패 파일", 10));
-            grid.Columns.Add(CreateTextColumn("Path", "백업 폴더", 36));
+            grid.Columns.Add(CreateTextColumn("Status", "상태", 12));
+            var progressColumn = CreateTextColumn("Progress", "완성도", 22);
+            progressColumn.MinimumWidth = 115;
+            grid.Columns.Add(progressColumn);
+            grid.Columns.Add(CreateTextColumn("Failures", "실패", 7));
+            grid.Columns.Add(new DataGridViewButtonColumn
+            {
+                Name = "Resume", HeaderText = "이어하기", Width = 88,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None, FlatStyle = FlatStyle.Flat
+            });
+            grid.Columns.Add(new DataGridViewButtonColumn
+            {
+                Name = "Delete", HeaderText = "삭제", Width = 58,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None, FlatStyle = FlatStyle.Flat
+            });
+            var checkpoints = _store.LoadCheckpoints().ToDictionary(item => item.RunId);
+            var progressByRun = new Dictionary<Guid, (int? Percent, string Label)>();
+            var resumableRuns = new HashSet<Guid>();
             foreach (var run in _data.Runs.OrderByDescending(item => item.StartedAt))
             {
-                var jobName = _data.Jobs.FirstOrDefault(job => job.Id == run.JobId)?.Name ?? "삭제된 작업";
-                var row = grid.Rows.Add(run.StartedAt.ToString("yyyy-MM-dd HH:mm:ss"), jobName,
-                    StatusText(run.Status), run.CopiedFiles, run.FailedFiles, run.SnapshotPath);
-                grid.Rows[row].Tag = run;
+                var job = _data.Jobs.FirstOrDefault(item => item.Id == run.JobId);
+                var idle = !_activeJobIds.Contains(run.JobId);
+                checkpoints.TryGetValue(run.Id, out var checkpoint);
+                if (idle && job is not null && checkpoint?.HasBackupFolder() == true)
+                    resumableRuns.Add(run.Id);
+                var total = !string.IsNullOrWhiteSpace(checkpoint?.SnapshotPath) ? checkpoint.Files.Length : run.TotalFiles;
+                var copied = checkpoint?.CopiedFiles ?? run.CopiedFiles;
+                int? percent = run.Status == BackupRunStatus.Completed ? 100
+                    : total > 0 ? (int)Math.Clamp(100L * copied / total.Value, 0, 100) : null;
+                var count = total is int knownTotal ? $"{copied:N0}/{knownTotal:N0}" : $"{copied:N0}개";
+                var label = percent.HasValue ? $"{percent}%   {count}" : $"—   {count}";
+                progressByRun.Add(run.Id, (percent, label));
+                var rowIndex = grid.Rows.Add(run.StartedAt.ToString("yy-MM-dd HH:mm:ss"), job?.Name ?? "삭제된 작업",
+                    StatusText(run.Status), label, run.FailedFiles, resumableRuns.Contains(run.Id) ? "이어하기" : "—",
+                    idle ? "삭제" : "—");
+                var row = grid.Rows[rowIndex];
+                row.Tag = run;
+                var (background, foreground) = HistoryStatusColors(run.Status);
+                var statusStyle = row.Cells["Status"].Style;
+                statusStyle.BackColor = statusStyle.SelectionBackColor = background;
+                statusStyle.ForeColor = statusStyle.SelectionForeColor = foreground;
+                row.Cells["Delete"].Style.ForeColor = idle ? Palette.Danger : Palette.Muted;
             }
-            grid.CellDoubleClick += (_, _) => OpenSelectedSnapshot();
+            void UpdateResumeButton() => resume.Enabled =
+                grid.CurrentRow?.Tag is BackupRun run && resumableRuns.Contains(run.Id);
+            grid.SelectionChanged += (_, _) => UpdateResumeButton();
+            grid.CellContentClick += (_, e) =>
+            {
+                if (e.RowIndex < 0 || e.ColumnIndex < 0 || grid.Rows[e.RowIndex].Tag is not BackupRun run)
+                    return;
+                var column = grid.Columns[e.ColumnIndex].Name;
+                if (column == "Resume" && resumableRuns.Contains(run.Id))
+                    ResumeRun(run);
+                else if (column == "Delete" && !_activeJobIds.Contains(run.JobId))
+                    DeleteRun(run);
+            };
+            grid.CellDoubleClick += (_, e) =>
+            {
+                if (e.ColumnIndex >= 0 && grid.Columns[e.ColumnIndex] is not DataGridViewButtonColumn)
+                    OpenSelectedSnapshot();
+            };
+            grid.CellPainting += (_, e) =>
+            {
+                if (e.RowIndex < 0 || e.ColumnIndex != progressColumn.Index ||
+                    grid.Rows[e.RowIndex].Tag is not BackupRun run)
+                    return;
+                var (percent, label) = progressByRun[run.Id];
+                PaintHistoryProgress(e, percent, label, HistoryStatusColors(run.Status).Foreground);
+            };
             _historyGrid = grid;
             card.Controls.Add(grid);
+            UpdateResumeButton();
         }
         page.Controls.Add(card, 0, 1);
         return page;
+    }
+
+    private static (Color Background, Color Foreground) HistoryStatusColors(BackupRunStatus status) => status switch
+    {
+        BackupRunStatus.Completed => (Color.FromArgb(229, 245, 236), Color.FromArgb(23, 99, 63)),
+        BackupRunStatus.CompletedWithErrors or BackupRunStatus.Paused =>
+            (Color.FromArgb(255, 241, 219), Color.FromArgb(139, 81, 8)),
+        BackupRunStatus.Failed => (Color.FromArgb(252, 233, 233), Palette.Danger),
+        BackupRunStatus.Running => (Color.FromArgb(231, 239, 255), Palette.Accent),
+        _ => (Palette.Canvas, Palette.Muted)
+    };
+
+    private static void PaintHistoryProgress(DataGridViewCellPaintingEventArgs e, int? percent, string label, Color accent)
+    {
+        e.Paint(e.ClipBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.SelectionBackground |
+                             DataGridViewPaintParts.Border | DataGridViewPaintParts.Focus);
+        var bounds = e.CellBounds;
+        var track = new Rectangle(bounds.Left + 7, bounds.Bottom - 10, Math.Max(0, bounds.Width - 14), 5);
+        e.Graphics!.FillRectangle(Brushes.Gainsboro, track);
+        if (percent is int value)
+        {
+            using var fill = new SolidBrush(accent);
+            e.Graphics.FillRectangle(fill, track.X, track.Y, track.Width * value / 100, track.Height);
+        }
+        var text = new Rectangle(bounds.Left + 7, bounds.Top + 2, track.Width, Math.Max(0, bounds.Height - 13));
+        TextRenderer.DrawText(e.Graphics, label, e.CellStyle!.Font, text, Palette.Text,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        e.Handled = true;
     }
 
     private static Control BuildSettingsPage()
@@ -607,15 +741,140 @@ public sealed class MainForm : Form
             return;
         }
 
-        ShowBackupRun(selected);
+        var checkpoints = _store.LoadCheckpoints()
+            .Where(item => item.JobId == selected.Id && item.HasBackupFolder())
+            .Reverse()
+            .ToArray();
+        if (checkpoints.Length == 0)
+        {
+            ShowBackupRun(selected);
+            return;
+        }
+
+        using var choice = new Form
+        {
+            Text = $"백업 실행 · {selected.Name}",
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false,
+            ClientSize = new Size(520, 112 + Math.Min(checkpoints.Length, 6) * 30),
+            Font = Font,
+            BackColor = Palette.Canvas
+        };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 1, RowCount = 3 };
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+        layout.Controls.Add(new Label
+        {
+            Text = "중단된 백업을 선택하거나 새로 시작하세요.",
+            AutoSize = true
+        }, 0, 0);
+        var runs = new DataGridView
+        {
+            Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false,
+            AllowUserToDeleteRows = false, RowHeadersVisible = false,
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+            MultiSelect = false, AutoGenerateColumns = false,
+            BackgroundColor = Color.White, BorderStyle = BorderStyle.FixedSingle,
+            RowTemplate = { Height = 30 }
+        };
+        runs.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "시작 시각", Width = 150 });
+        runs.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "완성도", Width = 160 });
+        runs.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "상태", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill });
+        foreach (var item in checkpoints)
+        {
+            var progress = string.IsNullOrWhiteSpace(item.SnapshotPath)
+                ? "파일 검색 전"
+                : $"{(item.Files.Length == 0 ? 0 : 100 * item.CopiedFiles / item.Files.Length)}%  {item.CopiedFiles:N0}/{item.Files.Length:N0}개";
+            var row = runs.Rows.Add(item.StartedAt.ToString("yy-MM-dd HH:mm:ss"), progress,
+                item.HasBackupFolder() ? "이어서 가능" : "폴더 없음");
+            runs.Rows[row].Tag = item;
+            var colors = item.HasBackupFolder()
+                ? (Color.FromArgb(231, 239, 255), Palette.Accent)
+                : (Palette.Canvas, Palette.Muted);
+            runs.Rows[row].Cells[2].Style.BackColor = colors.Item1;
+            runs.Rows[row].Cells[2].Style.ForeColor = colors.Item2;
+        }
+        layout.Controls.Add(runs, 0, 1);
+        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
+        var cancel = CreateButton("취소", 64);
+        cancel.DialogResult = DialogResult.Cancel;
+        var start = CreateButton("새로 시작", 96);
+        start.DialogResult = DialogResult.No;
+        var resume = CreateButton("이어서 실행", 104, primary: true);
+        resume.DialogResult = DialogResult.Yes;
+        resume.Enabled = false;
+        runs.SelectionChanged += (_, _) => resume.Enabled = runs.CurrentRow?.Tag is BackupRunCheckpoint item && item.HasBackupFolder();
+        actions.Controls.AddRange([cancel, start, resume]);
+        layout.Controls.Add(actions, 0, 2);
+        choice.Controls.Add(layout);
+        choice.CancelButton = cancel;
+
+        var decision = choice.ShowDialog(this);
+        if (decision == DialogResult.No)
+            ShowBackupRun(selected);
+        else if (decision == DialogResult.Yes && runs.CurrentRow?.Tag is BackupRunCheckpoint checkpoint)
+            ShowBackupRun(selected, checkpoint);
     }
 
     private void ShowBackupRun(BackupJob selected, BackupRunCheckpoint? checkpoint = null)
     {
+        var isResume = checkpoint is not null;
         if (!_activeJobIds.Add(selected.Id))
+        {
+            ShowMessage("이 백업 작업은 이미 실행 중입니다.");
             return;
+        }
 
-        var dialog = new BackupRunDialog(selected, _runner, checkpoint)
+        try
+        {
+            if (checkpoint is null)
+            {
+                var startedAt = DateTime.Now;
+                checkpoint = new BackupRunCheckpoint(
+                    Guid.NewGuid(), selected.Id, startedAt, string.Empty, selected.SourcePath,
+                    [], [], 0, []);
+                _store.SaveCheckpoint(checkpoint);
+                _data.Runs.Add(new BackupRun(
+                    checkpoint.RunId, selected.Id, startedAt, null, string.Empty,
+                    BackupRunStatus.Running, 0, 0, 0, []));
+                _store.Save(_data);
+            }
+            else if (_data.Runs.All(run => run.Id != checkpoint.RunId))
+            {
+                _data.Runs.Add(new BackupRun(
+                    checkpoint.RunId, selected.Id, checkpoint.StartedAt, null, checkpoint.SnapshotPath,
+                    BackupRunStatus.Running, checkpoint.CopiedFiles, checkpoint.FailedFiles,
+                    checkpoint.CopiedBytes, []));
+                _store.Save(_data);
+            }
+            else
+            {
+                var runIndex = _data.Runs.FindIndex(run => run.Id == checkpoint.RunId);
+                _data.Runs[runIndex] = _data.Runs[runIndex] with
+                {
+                    Status = BackupRunStatus.Running,
+                    FinishedAt = null,
+                    SnapshotPath = checkpoint.SnapshotPath,
+                    CopiedFiles = checkpoint.CopiedFiles,
+                    FailedFiles = checkpoint.FailedFiles,
+                    CopiedBytes = checkpoint.CopiedBytes
+                };
+                _store.Save(_data);
+            }
+        }
+        catch (Exception exception)
+        {
+            _activeJobIds.Remove(selected.Id);
+            MessageBox.Show(this, $"실행 기록과 이어하기 정보를 저장하지 못했습니다.\n{exception.Message}",
+                "백업 준비 오류", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        var dialog = new BackupRunDialog(selected, _runner, checkpoint, isResume)
         {
             StartPosition = FormStartPosition.Manual
         };
@@ -633,18 +892,61 @@ public sealed class MainForm : Form
         dialog.Show();
     }
 
-    private void ResumeInterruptedBackup()
+    private void ResumeRun(BackupRun run)
     {
-        var checkpoint = _store.LoadCheckpoints().FirstOrDefault();
+        var checkpoint = _store.LoadCheckpoints().FirstOrDefault(item => item.RunId == run.Id);
         if (checkpoint is null)
+        {
+            ShowMessage("선택한 기록에 이어하기 체크포인트가 없습니다.");
             return;
-        var job = _data.Jobs.FirstOrDefault(item => item.Id == checkpoint.JobId);
+        }
+        if (!checkpoint.HasBackupFolder())
+        {
+            ShowMessage("기존 백업 폴더가 없거나 접근할 수 없습니다. 백업 작업에서 새로 시작하세요.");
+            return;
+        }
+        var job = _data.Jobs.FirstOrDefault(item => item.Id == run.JobId);
         if (job is null)
         {
-            _store.DeleteCheckpoint(checkpoint.RunId);
+            ShowMessage("기록에 연결된 백업 작업을 찾을 수 없습니다.");
             return;
         }
         ShowBackupRun(job, checkpoint);
+    }
+
+    private void DeleteRun(BackupRun run)
+    {
+        if (_activeJobIds.Contains(run.JobId))
+        {
+            ShowMessage("실행 중인 작업의 기록은 삭제할 수 없습니다.");
+            return;
+        }
+        if (MessageBox.Show(this, "선택한 실행 기록과 이어하기 정보를 삭제할까요?\n백업 파일과 로그는 그대로 남습니다.",
+                "실행 기록 삭제", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+
+        var previousRuns = _data.Runs;
+        try
+        {
+            _data.Runs = previousRuns.Where(item => item.Id != run.Id).ToList();
+            _store.Save(_data);
+            try
+            {
+                _store.DeleteCheckpoint(run.Id);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                _data.Runs = previousRuns;
+                _store.Save(_data);
+                throw;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _data.Runs = previousRuns;
+            ShowMessage($"실행 기록을 삭제하지 못했습니다.\n{error.Message}");
+        }
+        Navigate(AppPage.History);
     }
 
     private void MinimizeWindow()

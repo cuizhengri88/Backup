@@ -7,6 +7,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
+from uuid import UUID
 
 from .models import BackupData
 
@@ -94,6 +95,7 @@ class BackupDataStore:
                     "CopiedBytes": run.copied_bytes,
                     "Errors": run.errors,
                     "LogPath": run.log_path,
+                    "TotalFiles": run.total_files,
                 }
                 for run in data.runs
             ],
@@ -124,18 +126,51 @@ class BackupDataStore:
             try:
                 with checkpoint_path.open("r", encoding="utf-8-sig") as stream:
                     value = json.load(stream)
-                if isinstance(value, dict):
-                    checkpoints.append(value)
-            except (OSError, json.JSONDecodeError):
+                if not isinstance(value, dict):
+                    continue
+                UUID(value["run_id"])
+                UUID(value["job_id"])
+                datetime.fromisoformat(value["started_at"])
+                if not isinstance(value.get("files", []), list):
+                    continue
+                progress_path = checkpoint_path.with_suffix(".progress.json")
+                if progress_path.is_file():
+                    try:
+                        with progress_path.open("r", encoding="utf-8-sig") as progress_stream:
+                            value.update(json.load(progress_stream))
+                    except (OSError, json.JSONDecodeError):
+                        pass
+                checkpoints.append(value)
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
                 continue
         return sorted(checkpoints, key=lambda item: item.get("started_at", ""))
 
+    def save_checkpoint_progress(
+        self, run_id: str, copied_files: int, failed_files: int, copied_bytes: int
+    ) -> None:
+        self.checkpoint_directory.mkdir(parents=True, exist_ok=True)
+        progress_path = self.checkpoint_directory / f"{run_id}.progress.json"
+        temporary_path = progress_path.with_suffix(".json.tmp")
+        payload = {
+            "copied_files": copied_files,
+            "failed_files": failed_files,
+            "copied_bytes": copied_bytes,
+        }
+        with temporary_path.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, progress_path)
+
     def delete_checkpoint(self, run_id: str) -> None:
-        checkpoint_path = self.checkpoint_directory / f"{run_id}.json"
-        try:
-            checkpoint_path.unlink()
-        except FileNotFoundError:
-            pass
+        for checkpoint_path in (
+            self.checkpoint_directory / f"{run_id}.json",
+            self.checkpoint_directory / f"{run_id}.progress.json",
+        ):
+            try:
+                checkpoint_path.unlink()
+            except FileNotFoundError:
+                pass
 
 
 class BackupRunLogger:

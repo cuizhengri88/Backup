@@ -100,7 +100,15 @@ internal static class Program
 
         var job = data.Jobs[index];
         var runner = new FileSystemBackupRunner();
-        var checkpoint = store.LoadCheckpoints().FirstOrDefault(item => item.JobId == jobId);
+        var startedAt = DateTime.Now;
+        var checkpoint = new BackupRunCheckpoint(
+            Guid.NewGuid(), job.Id, startedAt, string.Empty, job.SourcePath,
+            [], [], 0, []);
+        store.SaveCheckpoint(checkpoint);
+        data.Runs.Add(new BackupRun(
+            checkpoint.RunId, job.Id, startedAt, null, string.Empty,
+            BackupRunStatus.Running, 0, 0, 0, []));
+        store.Save(data);
         var run = runner.RunAsync(
             job, new BackupRunControl(), progress: null, resumeCheckpoint: checkpoint).GetAwaiter().GetResult();
         var existingRunIndex = data.Runs.FindIndex(item => item.Id == run.Id);

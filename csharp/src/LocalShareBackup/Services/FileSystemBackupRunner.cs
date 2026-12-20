@@ -28,10 +28,24 @@ public sealed class FileSystemBackupRunner : IBackupRunner
         var token = linkedCancellation.Token;
         var startedAt = resumeCheckpoint?.StartedAt ?? DateTime.Now;
         var runId = resumeCheckpoint?.RunId ?? Guid.NewGuid();
+        var dataStore = new BackupDataStore();
         var errors = new List<string>();
         var copiedFiles = 0;
         long copiedBytes = 0;
         string snapshotPath = string.Empty;
+        int? totalFiles = null;
+        var lastSavedAt = Environment.TickCount64;
+        var progressPending = false;
+        void SaveProgress(bool force = false)
+        {
+            var now = Environment.TickCount64;
+            if (progressPending && (force || now - lastSavedAt >= 1000))
+            {
+                dataStore.SaveCheckpointProgress(runId, copiedFiles, errors.Count, copiedBytes);
+                lastSavedAt = now;
+                progressPending = false;
+            }
+        }
         using var logger = new BackupRunLogger(job.Id, startedAt);
 
         try
@@ -47,18 +61,21 @@ public sealed class FileSystemBackupRunner : IBackupRunner
             List<string> directories;
             List<string> files;
             long totalBytes;
-            if (resumeCheckpoint is not null)
+            var hasSavedSnapshot = resumeCheckpoint is not null &&
+                                   !string.IsNullOrWhiteSpace(resumeCheckpoint.SnapshotPath);
+            if (hasSavedSnapshot)
             {
-                if (resumeCheckpoint.JobId != job.Id ||
-                    !string.Equals(resumeCheckpoint.SourcePath, source, StringComparison.OrdinalIgnoreCase))
+                var savedCheckpoint = resumeCheckpoint!;
+                if (savedCheckpoint.JobId != job.Id ||
+                    !string.Equals(savedCheckpoint.SourcePath, source, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("저장된 이어하기 정보와 백업 작업이 일치하지 않습니다.");
-                snapshotPath = resumeCheckpoint.SnapshotPath;
-                if (!Directory.Exists(ToIoPath(snapshotPath)))
+                snapshotPath = savedCheckpoint.SnapshotPath;
+                if (!savedCheckpoint.HasBackupFolder())
                     throw new DirectoryNotFoundException($"이어서 저장할 백업 폴더를 찾을 수 없습니다: {snapshotPath}");
-                directories = resumeCheckpoint.Directories.ToList();
-                files = resumeCheckpoint.Files.ToList();
-                totalBytes = resumeCheckpoint.TotalBytes;
-                errors.AddRange(resumeCheckpoint.ScanErrors);
+                directories = savedCheckpoint.Directories.ToList();
+                files = savedCheckpoint.Files.ToList();
+                totalBytes = savedCheckpoint.TotalBytes;
+                errors.AddRange(savedCheckpoint.ScanErrors);
                 logger.Write("INFO", $"중단된 백업 이어하기: {snapshotPath}");
             }
             else
@@ -75,8 +92,9 @@ public sealed class FileSystemBackupRunner : IBackupRunner
                 resumeCheckpoint = new BackupRunCheckpoint(
                     runId, job.Id, startedAt, snapshotPath, source,
                     directories.ToArray(), files.ToArray(), totalBytes, errors.ToArray());
+                dataStore.SaveCheckpoint(resumeCheckpoint);
             }
-            new BackupDataStore().SaveCheckpoint(resumeCheckpoint);
+            totalFiles = files.Count;
             logger.Write("INFO", $"백업 폴더: {snapshotPath}");
 
             foreach (var error in errors)
@@ -85,13 +103,7 @@ public sealed class FileSystemBackupRunner : IBackupRunner
             progress?.Report(new BackupProgress(
                 "파일 검색 완료", 0, files.Count, errors.Count, 0, "백업 준비 완료", totalBytes, 0,
                 $"전체 {files.Count:N0}개 파일 검색 완료 ({totalBytes:N0}바이트)"));
-            foreach (var directory in directories)
-            {
-                token.ThrowIfCancellationRequested();
-                var relativeDirectory = Path.GetRelativePath(source, directory);
-                Directory.CreateDirectory(ToIoPath(Path.Combine(snapshotPath, relativeDirectory)));
-            }
-
+            var preparedDirectories = new HashSet<string>(StringComparer.Ordinal) { snapshotPath };
             for (var index = 0; index < files.Count; index++)
             {
                 control.WaitIfPaused(token);
@@ -99,18 +111,21 @@ public sealed class FileSystemBackupRunner : IBackupRunner
                 var sourceFile = files[index];
                 var relativePath = Path.GetRelativePath(source, sourceFile);
                 var targetFile = Path.Combine(snapshotPath, relativePath);
-                Directory.CreateDirectory(ToIoPath(Path.GetDirectoryName(targetFile)!));
-                if (IsCompletedCopy(sourceFile, targetFile))
+                if (hasSavedSnapshot && CompletedCopySize(sourceFile, targetFile) is long existingBytes)
                 {
-                    var existingBytes = new FileInfo(ToIoPath(sourceFile)).Length;
                     copiedBytes += existingBytes;
                     copiedFiles++;
+                    progressPending = true;
+                    SaveProgress();
                     progress?.Report(new BackupProgress(
                         relativePath, index + 1, files.Count, errors.Count,
                         copiedBytes, "기존 복사 파일 확인", totalBytes, existingBytes,
                         $"이어하기: 이미 복사된 파일 확인 — {relativePath}"));
                     continue;
                 }
+                var targetDirectory = Path.GetDirectoryName(targetFile)!;
+                if (preparedDirectories.Add(targetDirectory))
+                    Directory.CreateDirectory(ToIoPath(targetDirectory));
                 logger.Write("INFO", $"파일 복사 시작: {relativePath}");
                 var lastProgressAt = Environment.TickCount64;
 
@@ -171,6 +186,17 @@ public sealed class FileSystemBackupRunner : IBackupRunner
                     totalBytes,
                     0,
                     copied ? $"완료: {relativePath}" : $"실패: {relativePath}"));
+                progressPending = true;
+                SaveProgress();
+            }
+
+            // Preserve empty folders without delaying the first file copy.
+            foreach (var directory in directories)
+            {
+                token.ThrowIfCancellationRequested();
+                var targetDirectory = Path.Combine(snapshotPath, Path.GetRelativePath(source, directory));
+                if (!preparedDirectories.Contains(targetDirectory))
+                    Directory.CreateDirectory(ToIoPath(targetDirectory));
             }
 
             var status = errors.Count == 0
@@ -179,17 +205,25 @@ public sealed class FileSystemBackupRunner : IBackupRunner
             logger.Write(status == BackupRunStatus.Completed ? "INFO" : "WARN",
                 $"백업 종료: {status}, 성공 {copiedFiles:N0}개, 실패 {errors.Count:N0}개, {copiedBytes:N0}바이트");
             if (status is BackupRunStatus.Completed or BackupRunStatus.CompletedWithErrors)
-                new BackupDataStore().DeleteCheckpoint(runId);
+                dataStore.DeleteCheckpoint(runId);
             return new BackupRun(
                 runId, job.Id, startedAt, DateTime.Now, snapshotPath,
-                status, copiedFiles, errors.Count, copiedBytes, errors.ToArray(), logger.FilePath);
+                status, copiedFiles, errors.Count, copiedBytes, errors.ToArray(), logger.FilePath, totalFiles);
         }
         catch (OperationCanceledException)
         {
+            try
+            {
+                SaveProgress(force: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                errors.Add($"진행 기록 저장 실패: {exception.Message}");
+            }
             logger.Write("WARN", $"백업 중지: 성공 {copiedFiles:N0}개, 실패 {errors.Count:N0}개");
             return new BackupRun(
                 runId, job.Id, startedAt, DateTime.Now, snapshotPath,
-                BackupRunStatus.Stopped, copiedFiles, errors.Count, copiedBytes, errors.ToArray(), logger.FilePath);
+                BackupRunStatus.Stopped, copiedFiles, errors.Count, copiedBytes, errors.ToArray(), logger.FilePath, totalFiles);
         }
         catch (Exception exception)
         {
@@ -197,7 +231,7 @@ public sealed class FileSystemBackupRunner : IBackupRunner
             logger.Write("ERROR", $"백업 중단 오류: {exception}");
             return new BackupRun(
                 runId, job.Id, startedAt, DateTime.Now, snapshotPath,
-                BackupRunStatus.Failed, copiedFiles, errors.Count, copiedBytes, errors.ToArray(), logger.FilePath);
+                BackupRunStatus.Failed, copiedFiles, errors.Count, copiedBytes, errors.ToArray(), logger.FilePath, totalFiles);
         }
     }
 
@@ -334,23 +368,25 @@ public sealed class FileSystemBackupRunner : IBackupRunner
         return totalBytes;
     }
 
-    private static bool IsCompletedCopy(string sourcePath, string targetPath)
+    private static long? CompletedCopySize(string sourcePath, string targetPath)
     {
         try
         {
-            var source = new FileInfo(ToIoPath(sourcePath));
             var target = new FileInfo(ToIoPath(targetPath));
-            return source.Exists && target.Exists &&
+            if (!target.Exists)
+                return null;
+            var source = new FileInfo(ToIoPath(sourcePath));
+            return source.Exists &&
                    source.Length == target.Length &&
-                   source.LastWriteTimeUtc == target.LastWriteTimeUtc;
+                   source.LastWriteTimeUtc == target.LastWriteTimeUtc ? target.Length : null;
         }
         catch (IOException)
         {
-            return false;
+            return null;
         }
         catch (UnauthorizedAccessException)
         {
-            return false;
+            return null;
         }
     }
 
@@ -364,7 +400,7 @@ public sealed class FileSystemBackupRunner : IBackupRunner
         return candidate;
     }
 
-    private static string ToIoPath(string path)
+    internal static string ToIoPath(string path)
     {
         var fullPath = Path.GetFullPath(path);
         if (!OperatingSystem.IsWindows() || fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))

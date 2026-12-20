@@ -55,6 +55,7 @@ class BackupRun:
     copied_bytes: int = 0
     errors: list[str] = field(default_factory=list)
     log_path: str = ""
+    total_files: int | None = None
 
     @classmethod
     def from_json(cls, value: dict[str, Any]) -> BackupRun:
@@ -70,6 +71,7 @@ class BackupRun:
             copied_bytes=int(_get(value, "CopiedBytes", "copiedBytes", default=0)),
             errors=list(_get(value, "Errors", "errors", default=[]) or []),
             log_path=str(_get(value, "LogPath", "logPath", default="")),
+            total_files=_get(value, "TotalFiles", "totalFiles"),
         )
 
 

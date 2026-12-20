@@ -83,11 +83,24 @@ public sealed class BackupDataStore
         if (!Directory.Exists(checkpointDirectory))
             return [];
         return Directory.EnumerateFiles(checkpointDirectory, "*.json")
+            .Where(path => !path.EndsWith(".progress.json", StringComparison.OrdinalIgnoreCase))
             .Select(path =>
             {
                 try
                 {
-                    return JsonSerializer.Deserialize<BackupRunCheckpoint>(File.ReadAllText(path), JsonOptions);
+                    var checkpoint = JsonSerializer.Deserialize<BackupRunCheckpoint>(File.ReadAllText(path), JsonOptions);
+                    if (checkpoint is null)
+                        return null;
+                    var progressPath = Path.Combine(checkpointDirectory, $"{checkpoint.RunId:N}.progress.json");
+                    if (!File.Exists(progressPath))
+                        return checkpoint;
+                    var progress = JsonSerializer.Deserialize<BackupRunProgress>(File.ReadAllText(progressPath), JsonOptions);
+                    return progress is null ? checkpoint : checkpoint with
+                    {
+                        CopiedFiles = progress.CopiedFiles,
+                        FailedFiles = progress.FailedFiles,
+                        CopiedBytes = progress.CopiedBytes
+                    };
                 }
                 catch (JsonException)
                 {
@@ -100,11 +113,29 @@ public sealed class BackupDataStore
             .ToArray();
     }
 
+    public void SaveCheckpointProgress(Guid runId, int copiedFiles, int failedFiles, long copiedBytes)
+    {
+        var checkpointDirectory = Path.Combine(Path.GetDirectoryName(_dataPath)!, "Checkpoints");
+        Directory.CreateDirectory(checkpointDirectory);
+        var path = Path.Combine(checkpointDirectory, $"{runId:N}.progress.json");
+        var temporaryPath = path + ".tmp";
+        var progress = new BackupRunProgress(copiedFiles, failedFiles, copiedBytes);
+        using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            JsonSerializer.Serialize(stream, progress, JsonOptions);
+            stream.Flush(flushToDisk: true);
+        }
+        File.Move(temporaryPath, path, overwrite: true);
+    }
+
     public void DeleteCheckpoint(Guid runId)
     {
         var path = Path.Combine(Path.GetDirectoryName(_dataPath)!, "Checkpoints", $"{runId:N}.json");
         if (File.Exists(path))
             File.Delete(path);
+        var progressPath = Path.Combine(Path.GetDirectoryName(_dataPath)!, "Checkpoints", $"{runId:N}.progress.json");
+        if (File.Exists(progressPath))
+            File.Delete(progressPath);
     }
 }
 
@@ -117,7 +148,16 @@ public sealed record BackupRunCheckpoint(
     string[] Directories,
     string[] Files,
     long TotalBytes,
-    string[] ScanErrors);
+    string[] ScanErrors,
+    int CopiedFiles = 0,
+    int FailedFiles = 0,
+    long CopiedBytes = 0)
+{
+    public bool HasBackupFolder() => !string.IsNullOrWhiteSpace(SnapshotPath) &&
+        Directory.Exists(FileSystemBackupRunner.ToIoPath(SnapshotPath));
+}
+
+public sealed record BackupRunProgress(int CopiedFiles, int FailedFiles, long CopiedBytes);
 
 public sealed class BackupData
 {

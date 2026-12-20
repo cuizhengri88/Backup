@@ -21,7 +21,7 @@ Or run the .NET command directly:
 dotnet run --project .\src\LocalShareBackup\LocalShareBackup.csproj
 ```
 
-The separate Python implementation is in [../python/README.md](../python/README.md). It uses Python 3 and Tkinter and shares backup job and run history data with this app.
+The separate Python implementation is in [../python/README.md](../python/README.md). It uses Python 3 and Tkinter and stores its own settings and run history in its installation folder.
 
 ## Publish a single-file executable
 
@@ -82,7 +82,7 @@ The script publishes the app and creates `installer-output\LocalShareBackup-Setu
 - Register a daily run time with Windows Task Scheduler; the user must be logged in and the PC must be on and awake. Missed runs are skipped until the next day.
 - Show live progress, file counts, bytes copied, transfer speed, current file, and recent details
 - Minimize the app or backup progress window while a backup continues in the background
-- Resume interrupted backups on the next launch from a file-level checkpoint
+- Record each backup when it starts and resume an interrupted run from History using its file-level checkpoint
 - Save per-run detailed logs and view them later from run history
 - Write startup and unexpected error diagnostics to the installed app folder's `Logs\yyyy\MM\application-yyyy-MM-dd.log`
 

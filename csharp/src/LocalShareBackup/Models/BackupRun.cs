@@ -11,5 +11,6 @@ public sealed record BackupRun(
     int FailedFiles,
     long CopiedBytes,
     string[] Errors,
-    string LogPath = "");
+    string LogPath = "",
+    int? TotalFiles = null);
 

@@ -6,9 +6,9 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from .models import BackupJob, next_daily_run
+from .models import BackupJob, BackupRun, next_daily_run
 from .storage import BackupDataStore
 
 
@@ -75,10 +75,25 @@ def run_scheduled_job(data_store: BackupDataStore, job_id: UUID) -> int:
 
     from .backup import RunControl, run_backup
 
-    checkpoint = next(
-        (item for item in data_store.load_checkpoints() if item.get("job_id") == str(job.id)),
-        None,
-    )
+    run_id = uuid4()
+    started_at = datetime.now()
+    checkpoint = {
+        "run_id": str(run_id),
+        "job_id": str(job.id),
+        "started_at": started_at.isoformat(timespec="microseconds"),
+        "snapshot_path": "",
+        "source_path": job.source_path,
+        "directories": [],
+        "files": [],
+        "total_bytes": 0,
+        "scan_errors": [],
+    }
+    data_store.save_checkpoint(checkpoint)
+    data.runs.append(BackupRun(
+        id=run_id, job_id=job.id, started_at=started_at, finished_at=None,
+        snapshot_path="", status="Running",
+    ))
+    data_store.save(data)
     result = run_backup(job, RunControl.create(), lambda _progress: None, checkpoint)
     existing_index = next((index for index, run in enumerate(data.runs) if run.id == result.id), None)
     if existing_index is None:

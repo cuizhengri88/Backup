@@ -37,6 +37,14 @@ STATUS_TEXT = {
     "None": "실행 전", "Waiting": "대기 중", "Running": "실행 중", "Paused": "일시 중지",
     "Completed": "완료", "CompletedWithErrors": "일부 실패", "Failed": "실패", "Stopped": "중지됨",
 }
+HISTORY_COLORS = {
+    "Completed": ("#e5f5ec", "#17633f"),
+    "CompletedWithErrors": ("#fff1db", "#8b5108"),
+    "Failed": ("#fce9e9", "#a52b38"),
+    "Running": ("#e7efff", "#2358a4"),
+    "Paused": ("#fff1db", "#8b5108"),
+    "Stopped": ("#edf0f4", "#475569"),
+}
 
 
 class BackupApplication(tk.Tk):
@@ -47,10 +55,10 @@ class BackupApplication(tk.Tk):
         self.store = BackupDataStore()
         self.scheduler = WindowsTaskScheduler()
         self.data = self.store.load()
+        self._restore_checkpoint_records()
         self.current_page = "대시보드"
         self.active_job_ids: set[UUID] = set()
         self.jobs_tree: ttk.Treeview | None = None
-        self.history_tree: ttk.Treeview | None = None
         self.nav_buttons: dict[str, tk.Button] = {}
 
         self.title("로컬 백업 관리")
@@ -67,13 +75,50 @@ class BackupApplication(tk.Tk):
         self._configure_styles()
         self._build_shell()
         self.navigate("대시보드")
-        self.after(400, self._resume_interrupted_backup)
+
+    def _restore_checkpoint_records(self) -> None:
+        """Recreate visible Running history rows when a process exited abruptly."""
+        existing_ids = {run.id for run in self.data.runs}
+        restored = False
+        for checkpoint in self.store.load_checkpoints():
+            run_id = UUID(checkpoint["run_id"])
+            existing_run = next((run for run in self.data.runs if run.id == run_id), None)
+            if existing_run is not None:
+                saved_snapshot = checkpoint.get("snapshot_path", "")
+                if saved_snapshot:
+                    existing_run.snapshot_path = saved_snapshot
+                existing_run.copied_files = int(checkpoint.get("copied_files", existing_run.copied_files))
+                existing_run.failed_files = int(checkpoint.get("failed_files", existing_run.failed_files))
+                existing_run.copied_bytes = int(checkpoint.get("copied_bytes", existing_run.copied_bytes))
+                if saved_snapshot or checkpoint.get("copied_files") is not None:
+                    restored = True
+                continue
+            job_id = UUID(checkpoint["job_id"])
+            if not any(job.id == job_id for job in self.data.jobs):
+                continue
+            self.data.runs.append(BackupRun(
+                id=run_id,
+                job_id=job_id,
+                started_at=datetime.fromisoformat(checkpoint["started_at"]),
+                finished_at=None,
+                snapshot_path=checkpoint.get("snapshot_path", ""),
+                status="Running",
+                copied_files=int(checkpoint.get("copied_files", 0)),
+                failed_files=int(checkpoint.get("failed_files", 0)),
+                copied_bytes=int(checkpoint.get("copied_bytes", 0)),
+            ))
+            existing_ids.add(run_id)
+            restored = True
+        if restored:
+            self.store.save(self.data)
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self)
         style.theme_use("vista" if "vista" in style.theme_names() else "clam")
-        style.configure("Treeview", rowheight=29, background="white", fieldbackground="white", foreground=TEXT)
-        style.configure("Treeview.Heading", background="#eef2f7", foreground=TEXT, font=("Malgun Gothic", 9, "bold"))
+        style.configure("Treeview", rowheight=32, background="white", fieldbackground="white", foreground=TEXT,
+                        borderwidth=0, relief="flat", font=("Malgun Gothic", 9))
+        style.configure("Treeview.Heading", background="#e8eef6", foreground=TEXT,
+                        font=("Malgun Gothic", 9, "bold"), relief="flat", padding=(7, 7))
         style.map("Treeview", background=[("selected", "#dce9f8")], foreground=[("selected", TEXT)])
         style.configure("Horizontal.TProgressbar", troughcolor="#e7edf4", background=ACCENT)
 
@@ -153,7 +198,6 @@ class BackupApplication(tk.Tk):
         for child in self.page_host.winfo_children():
             child.destroy()
         self.jobs_tree = None
-        self.history_tree = None
         {"대시보드": self._dashboard, "백업 작업": self._jobs_page,
          "실행 기록": self._history_page, "설정": self._settings_page}[page]()
 
@@ -226,34 +270,101 @@ class BackupApplication(tk.Tk):
             return
         tree = self._tree(card, ("name", "source", "share", "schedule", "status", "last"),
                           ("작업 이름", "로컬 원본 폴더", "공유 대상 폴더", "예약", "최근 상태", "최근 실행"))
+        for status, (background, foreground) in HISTORY_COLORS.items():
+            tree.tag_configure(status, background=background, foreground=foreground)
         self.jobs_tree = tree
         for job in self.data.jobs:
             schedule = f"매일 {job.daily_run_time:%H:%M}" if job.schedule_enabled and job.daily_run_time else "없음"
-            tree.insert("", "end", iid=str(job.id), values=(job.name, job.source_path, job.share_path,
+            tree.insert("", "end", iid=str(job.id), tags=(job.last_run_status,), values=(job.name, job.source_path, job.share_path,
                         schedule, STATUS_TEXT.get(job.last_run_status, job.last_run_status),
                         _format_date(job.last_run_at)))
         tree.bind("<Double-1>", lambda _event: self.edit_selected())
 
     def _history_page(self) -> None:
-        """Show past snapshots and provide access to their folder and log."""
-        toolbar = tk.Frame(self.page_host, bg=BG)
-        toolbar.pack(fill="x", pady=(2, 7))
-        self._button(toolbar, "백업 폴더 열기", self.open_snapshot).pack(side="left", padx=(0, 7))
-        self._button(toolbar, "상세 로그 보기", self.open_log).pack(side="left", padx=5)
-        card = self._card(self.page_host, padding=(14, 11))
+        card = self._card(self.page_host, padding=(0, 0))
         card.pack(fill="both", expand=True)
         if not self.data.runs:
             self._empty(card, "실행 기록이 없습니다", "백업을 실행하면 날짜, 결과, 저장 경로가 여기에 표시됩니다.")
             return
-        tree = self._tree(card, ("started", "job", "status", "files", "failures", "path"),
-                          ("시작 시각", "작업", "결과", "복사 파일", "실패 파일", "백업 폴더"))
-        self.history_tree = tree
+
+        canvas = tk.Canvas(card, bg="white", highlightthickness=0)
+        scrollbar = ttk.Scrollbar(card, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        grid = tk.Frame(canvas, bg="#dce4ef")
+        grid_window = canvas.create_window(0, 0, anchor="nw", window=grid)
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(grid_window, width=event.width))
+        grid.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        def scroll(event) -> None:
+            canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+        canvas.bind("<MouseWheel>", scroll)
+        grid.bind("<MouseWheel>", scroll)
+        for column, title in enumerate(("시작 시각", "작업", "상태", "완성도", "실패", "동작")):
+            label = tk.Label(grid, text=title, bg="#e8eef6", fg=TEXT, padx=7, pady=8, anchor="w")
+            label.grid(row=0, column=column, sticky="nsew", padx=(0, 1), pady=(0, 1))
+            label.bind("<MouseWheel>", scroll)
+        grid.columnconfigure(1, weight=1)
+        grid.columnconfigure(3, weight=1)
+
         jobs = {job.id: job.name for job in self.data.jobs}
-        for run in sorted(self.data.runs, key=lambda item: item.started_at, reverse=True):
-            tree.insert("", "end", iid=str(run.id), values=(run.started_at.strftime("%Y-%m-%d %H:%M:%S"),
-                        jobs.get(run.job_id, "삭제된 작업"), STATUS_TEXT.get(run.status, run.status),
-                        run.copied_files, run.failed_files, run.snapshot_path))
-        tree.bind("<Double-1>", lambda _event: self.open_log())
+        checkpoints = {item["run_id"]: item for item in self.store.load_checkpoints()}
+        for row, run in enumerate(sorted(self.data.runs, key=lambda item: item.started_at, reverse=True), 1):
+            checkpoint = checkpoints.get(str(run.id))
+            background = "white" if row % 2 else "#f7f9fc"
+            status_bg, status_fg = HISTORY_COLORS.get(run.status, ("#edf0f4", MUTED))
+            cells = (
+                (0, run.started_at.strftime("%y-%m-%d %H:%M:%S"), background, TEXT),
+                (1, jobs.get(run.job_id, "삭제된 작업"), background, TEXT),
+                (2, STATUS_TEXT.get(run.status, run.status), status_bg, status_fg),
+                (4, f"{run.failed_files:,}", background, DANGER if run.failed_files else MUTED),
+            )
+            for column, value, fill, color in cells:
+                label = tk.Label(grid, text=value, width=14 if column == 1 else 0,
+                                 bg=fill, fg=color, padx=7, pady=6, anchor="w")
+                label.grid(row=row, column=column, sticky="nsew", padx=(0, 1), pady=(0, 1))
+                label.bind("<MouseWheel>", scroll)
+
+            total = len(checkpoint["files"]) if checkpoint and checkpoint.get("snapshot_path") else run.total_files
+            copied = checkpoint.get("copied_files", run.copied_files) if checkpoint else run.copied_files
+            percent = _history_percent(run.status, copied, total)
+            meter = tk.Frame(grid, bg=background, padx=6)
+            meter.grid(row=row, column=3, sticky="nsew", padx=(0, 1), pady=(0, 1))
+            meter.bind("<MouseWheel>", scroll)
+            bar = tk.Canvas(meter, width=55, height=6, bg="#e0e7ef", highlightthickness=0)
+            bar.pack(side="left", fill="x", expand=True)
+            bar.bind("<MouseWheel>", scroll)
+            if percent is not None:
+                fill = bar.create_rectangle(0, 0, 0, 6, fill=status_fg, width=0)
+                bar.bind("<Configure>", lambda event, widget=bar, item=fill, value=percent:
+                         widget.coords(item, 0, 0, event.width * value / 100, 6))
+            caption = f"{percent}%   {copied:,}/{total:,}" if percent is not None and total is not None else (
+                f"{percent}%   {copied:,}개" if percent is not None else f"—   {copied:,}개"
+            )
+            label = tk.Label(meter, text=caption, bg=background, fg=TEXT, padx=4)
+            label.pack(side="left")
+            label.bind("<MouseWheel>", scroll)
+
+            actions = tk.Frame(grid, bg=background, padx=4, pady=3)
+            actions.grid(row=row, column=5, sticky="nsew", pady=(0, 1))
+            actions.bind("<MouseWheel>", scroll)
+            idle = run.job_id not in self.active_job_ids
+            can_resume = idle and run.job_id in jobs and checkpoint and _has_backup_folder(checkpoint)
+            for name, callback, enabled in (
+                ("이어하기", self.resume_run, can_resume),
+                ("폴더", self.open_snapshot, bool(run.snapshot_path)),
+                ("로그", self.open_log, True),
+                ("삭제", self.delete_run, idle),
+            ):
+                button = tk.Button(
+                    actions, text=name, command=lambda action=callback, item=run: action(item),
+                    bg="white", fg=DANGER if name == "삭제" else ACCENT, relief="solid", bd=1,
+                    padx=5, pady=2, state="normal" if enabled else "disabled",
+                )
+                button.pack(side="left", padx=2)
+                button.bind("<MouseWheel>", scroll)
 
     def _settings_page(self) -> None:
         card = self._card(self.page_host, padding=(14, 11))
@@ -314,13 +425,67 @@ class BackupApplication(tk.Tk):
             messagebox.showinfo("백업 실행 중", "이 작업은 이미 실행 중입니다.", parent=self)
             return
 
-        self._run_job(job)
+        checkpoints = [
+            item for item in reversed(self.store.load_checkpoints())
+            if item["job_id"] == str(job.id) and _has_backup_folder(item)
+        ]
+        if not checkpoints:
+            self._run_job(job)
+            return
+
+        dialog = BackupStartDialog(self, job, checkpoints)
+        self.wait_window(dialog)
+        if dialog.confirmed:
+            self._run_job(job, dialog.checkpoint)
 
     def _run_job(self, job: BackupJob, resume_checkpoint: dict | None = None) -> None:
         if job.id in self.active_job_ids:
+            messagebox.showinfo("백업 실행 중", "이 작업은 이미 실행 중입니다.", parent=self)
             return
+
+        is_resume = resume_checkpoint is not None
+        if not is_resume:
+            run_id = uuid4()
+            started_at = datetime.now()
+            resume_checkpoint = {
+                "run_id": str(run_id),
+                "job_id": str(job.id),
+                "started_at": started_at.isoformat(timespec="microseconds"),
+                "snapshot_path": "",
+                "source_path": job.source_path,
+                "directories": [],
+                "files": [],
+                "total_bytes": 0,
+                "scan_errors": [],
+            }
+            self.store.save_checkpoint(resume_checkpoint)
+            self.data.runs.append(BackupRun(
+                id=run_id, job_id=job.id, started_at=started_at, finished_at=None,
+                snapshot_path="", status="Running",
+            ))
+            self.store.save(self.data)
+        else:
+            run_id = UUID(resume_checkpoint["run_id"])
+            existing_run = next((run for run in self.data.runs if run.id == run_id), None)
+            if existing_run is None:
+                started_at = datetime.fromisoformat(resume_checkpoint["started_at"])
+                self.data.runs.append(BackupRun(
+                    id=run_id, job_id=job.id, started_at=started_at, finished_at=None,
+                    snapshot_path=resume_checkpoint.get("snapshot_path", ""), status="Running",
+                    copied_files=int(resume_checkpoint.get("copied_files", 0)),
+                    failed_files=int(resume_checkpoint.get("failed_files", 0)),
+                    copied_bytes=int(resume_checkpoint.get("copied_bytes", 0)),
+                ))
+            else:
+                existing_run.status = "Running"
+                existing_run.finished_at = None
+                existing_run.snapshot_path = resume_checkpoint.get("snapshot_path", "")
+                existing_run.copied_files = int(resume_checkpoint.get("copied_files", 0))
+                existing_run.failed_files = int(resume_checkpoint.get("failed_files", 0))
+                existing_run.copied_bytes = int(resume_checkpoint.get("copied_bytes", 0))
+            self.store.save(self.data)
         self.active_job_ids.add(job.id)
-        run_dialog = BackupRunDialog(self, job, resume_checkpoint)
+        run_dialog = BackupRunDialog(self, job, resume_checkpoint, is_resume=is_resume)
         self.wait_window(run_dialog)
         self.active_job_ids.discard(job.id)
         if run_dialog.result:
@@ -339,13 +504,23 @@ class BackupApplication(tk.Tk):
                 job.next_run_at = next_daily_run(job.daily_run_time)
             self._save_and_refresh(self.current_page)
 
-    def _resume_interrupted_backup(self) -> None:
-        checkpoint = next(iter(self.store.load_checkpoints()), None)
+    def resume_run(self, run: BackupRun) -> None:
+        checkpoint = next(
+            (item for item in self.store.load_checkpoints() if item.get("run_id") == str(run.id)),
+            None,
+        )
         if checkpoint is None:
+            messagebox.showinfo("이어하기 불가", "이 기록에는 이어하기 체크포인트가 없습니다.", parent=self)
             return
-        job = next((item for item in self.data.jobs if str(item.id) == checkpoint.get("job_id")), None)
+        if not _has_backup_folder(checkpoint):
+            messagebox.showinfo(
+                "이어하기 불가", "기존 백업 폴더가 없거나 접근할 수 없습니다. 백업 작업에서 새로 시작하세요.",
+                parent=self,
+            )
+            return
+        job = next((item for item in self.data.jobs if item.id == run.job_id), None)
         if job is None:
-            self.store.delete_checkpoint(checkpoint.get("run_id", ""))
+            messagebox.showerror("작업 없음", "기록에 연결된 백업 작업을 찾을 수 없습니다.", parent=self)
             return
         self._run_job(job, checkpoint)
 
@@ -355,27 +530,39 @@ class BackupApplication(tk.Tk):
         selected_id = self.jobs_tree.selection()[0]
         return next((job for job in self.data.jobs if str(job.id) == selected_id), None)
 
-    def open_snapshot(self) -> None:
-        run = self._selected_run()
-        if run is None:
-            messagebox.showinfo("기록 선택", "열 백업 폴더가 있는 실행 기록을 선택하세요.", parent=self)
-        elif not run.snapshot_path or not os.path.isdir(run.snapshot_path):
+    def open_snapshot(self, run: BackupRun) -> None:
+        if not run.snapshot_path or not os.path.isdir(io_path(Path(run.snapshot_path))):
             messagebox.showerror("폴더 확인", "백업 폴더에 접근할 수 없습니다.", parent=self)
         else:
             os.startfile(run.snapshot_path)
 
-    def open_log(self) -> None:
-        run = self._selected_run()
-        if run is None:
-            messagebox.showinfo("기록 선택", "상세 로그를 확인할 실행 기록을 선택하세요.", parent=self)
-            return
+    def open_log(self, run: BackupRun) -> None:
         LogDialog(self, run, next((job.name for job in self.data.jobs if job.id == run.job_id), "삭제된 작업"))
 
-    def _selected_run(self) -> BackupRun | None:
-        if self.history_tree is None or not self.history_tree.selection():
-            return None
-        selected_id = self.history_tree.selection()[0]
-        return next((run for run in self.data.runs if str(run.id) == selected_id), None)
+    def delete_run(self, run: BackupRun) -> None:
+        if run.job_id in self.active_job_ids:
+            messagebox.showinfo("백업 실행 중", "실행 중인 작업의 기록은 삭제할 수 없습니다.", parent=self)
+            return
+        if not messagebox.askyesno(
+            "실행 기록 삭제", "선택한 실행 기록과 이어하기 정보를 삭제할까요?\n백업 파일과 로그는 그대로 남습니다.",
+            parent=self,
+        ):
+            return
+
+        old_runs = self.data.runs
+        try:
+            self.data.runs = [item for item in old_runs if item.id != run.id]
+            self.store.save(self.data)
+            try:
+                self.store.delete_checkpoint(str(run.id))
+            except OSError:
+                self.data.runs = old_runs
+                self.store.save(self.data)
+                raise
+        except OSError as error:
+            self.data.runs = old_runs
+            messagebox.showerror("삭제 오류", str(error), parent=self)
+        self.navigate("실행 기록")
 
     def _save_and_refresh(
         self,
@@ -431,6 +618,69 @@ class BackupApplication(tk.Tk):
         return tk.Button(parent, text=text, command=command, bg=background, fg=foreground,
                          activebackground="#e9eff7", relief="flat", highlightbackground=BORDER,
                          highlightthickness=1, padx=10, pady=5, cursor="hand2")
+
+
+class BackupStartDialog(tk.Toplevel):
+    """Choose an unfinished run or start a separate backup."""
+
+    def __init__(self, parent: BackupApplication, job: BackupJob, checkpoints: list[dict]) -> None:
+        super().__init__(parent)
+        self.withdraw()
+        self.title(f"백업 실행 · {job.name}")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.confirmed = False
+        self.checkpoint = None
+
+        body = tk.Frame(self, bg=BG, padx=14, pady=12)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="중단된 백업을 선택하거나 새로 시작하세요.", bg=BG, fg=TEXT).pack(anchor="w")
+        rows = tk.Frame(body)
+        rows.pack(fill="x", pady=8)
+        runs = ttk.Treeview(rows, columns=("started", "progress", "state"), show="headings", selectmode="browse", height=min(len(checkpoints), 6))
+        for column, heading, width in (("started", "시작 시각", 145), ("progress", "완성도", 150), ("state", "상태", 105)):
+            runs.heading(column, text=heading)
+            runs.column(column, width=width, minwidth=80, anchor="w")
+        scrollbar = ttk.Scrollbar(rows, orient="vertical", command=runs.yview)
+        runs.configure(yscrollcommand=scrollbar.set)
+        runs.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        for item in checkpoints:
+            started = datetime.fromisoformat(item["started_at"])
+            total = len(item.get("files", []))
+            copied = int(item.get("copied_files", 0))
+            progress = f"{copied:,}/{total:,}개 ({copied * 100 // total if total else 0}%)" if total else "파일 검색 전"
+            state = "이어서 가능" if _has_backup_folder(item) else "폴더 없음"
+            runs.insert("", "end", iid=str(item["run_id"]), values=(started.strftime("%y-%m-%d %H:%M:%S"), progress, state))
+
+        def choose(checkpoint: dict | None) -> None:
+            self.checkpoint = checkpoint
+            self.confirmed = True
+            self.destroy()
+
+        def resume() -> None:
+            selection = runs.selection()
+            if selection:
+                choose(next(item for item in checkpoints if item["run_id"] == selection[0]))
+
+        actions = tk.Frame(body, bg=BG)
+        actions.pack(anchor="e")
+        BackupApplication._button(actions, "취소", self.destroy).pack(side="right")
+        BackupApplication._button(actions, "새로 시작", lambda: choose(None)).pack(side="right", padx=6)
+        resume_button = BackupApplication._button(actions, "이어서 실행", resume, primary=True)
+        resume_button.configure(state="disabled")
+        resume_button.pack(side="right")
+        runs.bind("<<TreeviewSelect>>", lambda _: resume_button.configure(
+            state="normal" if runs.selection() and _has_backup_folder(next(item for item in checkpoints if item["run_id"] == runs.selection()[0])) else "disabled"
+        ))
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.update_idletasks()
+        left = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_reqwidth()) // 2
+        top = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_reqheight()) // 2
+        self.geometry(f"+{left}+{top}")
+        self.deiconify()
+        self.grab_set()
+        runs.focus_set()
 
 
 class JobDialog(tk.Toplevel):
@@ -574,7 +824,10 @@ class JobDialog(tk.Toplevel):
 class BackupRunDialog(tk.Toplevel):
     """Keep Tk widgets on the UI thread while the backup runs in a worker."""
 
-    def __init__(self, parent: BackupApplication, job: BackupJob, resume_checkpoint: dict | None = None) -> None:
+    def __init__(
+        self, parent: BackupApplication, job: BackupJob,
+        resume_checkpoint: dict | None = None, *, is_resume: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.job = job
         self.resume_checkpoint = resume_checkpoint
@@ -593,7 +846,7 @@ class BackupRunDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self._close)
         body = tk.Frame(self, bg=BG, padx=16, pady=12)
         body.pack(fill="both", expand=True)
-        initial_status = "중단된 백업 이어서 실행 중..." if resume_checkpoint else "백업 준비 중..."
+        initial_status = "중단된 백업 이어서 실행 중..." if is_resume else "백업 준비 중..."
         self.status = tk.Label(body, text=initial_status, bg=BG, fg=TEXT, font=("Malgun Gothic", 11, "bold"))
         self.status.pack(anchor="w", pady=(0, 7))
         self.progress = ttk.Progressbar(body, mode="indeterminate", maximum=100)
@@ -645,16 +898,27 @@ class BackupRunDialog(tk.Toplevel):
 
     def _worker(self) -> None:
         # Queue events so the worker never touches Tk widgets directly.
-        result = run_backup(
-            self.job,
-            self.control,
-            lambda progress: self.events.put(("progress", progress)),
-            self.resume_checkpoint,
-        )
+        try:
+            result = run_backup(
+                self.job,
+                self.control,
+                lambda progress: self.events.put(("progress", progress)),
+                self.resume_checkpoint,
+            )
+        except Exception as error:
+            checkpoint = self.resume_checkpoint or {}
+            now = datetime.now()
+            result = BackupRun(
+                id=UUID(checkpoint["run_id"]) if checkpoint else uuid4(),
+                job_id=self.job.id,
+                started_at=datetime.fromisoformat(checkpoint["started_at"]) if checkpoint else now,
+                finished_at=now, status="Failed", snapshot_path=checkpoint.get("snapshot_path", ""),
+                failed_files=1, errors=[str(error)],
+            )
         self.events.put(("done", result))
 
     def _poll(self) -> None:
-        while True:
+        for _ in range(200):
             try:
                 kind, payload = self.events.get_nowait()
             except queue.Empty:
@@ -664,7 +928,7 @@ class BackupRunDialog(tk.Toplevel):
             else:
                 self._finish(payload)
                 return
-        self.after(100, self._poll)
+        self.after(25, self._poll)
 
     def _update_progress(self, progress: dict) -> None:
         phase = progress["phase"]
@@ -699,11 +963,15 @@ class BackupRunDialog(tk.Toplevel):
             f"{_format_size(progress['total_bytes'])}  ·  {_format_size(int(self.bytes_per_second))}/초"
         )
         self.counts.configure(text=counts_text)
-        self.current_file.configure(text=f"현재 파일: {progress['file']}")
+        file_status = "복사본 확인 · 건너뜀" if progress.get("resumed") else "현재 파일"
+        self.current_file.configure(text=f"{file_status}: {progress['file']}")
         self.status.configure(text="일시 중지됨" if self.control.paused else "백업 중...")
         if phase == "file_done":
             level = "INFO" if progress["success"] else "ERROR"
-            self.append_log(level, f"{'완료' if progress['success'] else '실패'}: {progress['file']}")
+            detail = "완료" if progress["success"] else "실패"
+            if progress.get("resumed"):
+                detail = file_status
+            self.append_log(level, f"{detail}: {progress['file']}")
 
     def _toggle_pause(self) -> None:
         if self.control.paused:
@@ -799,6 +1067,17 @@ class LogDialog(tk.Toplevel):
             self, text="닫기", command=self.destroy, bg=ACCENT, fg="white",
             relief="flat", padx=18, pady=6,
         ).pack(anchor="e", padx=14, pady=12)
+
+
+def _history_percent(status: str, copied: int, total: int | None) -> int | None:
+    if status == "Completed":
+        return 100
+    return max(0, min(100, copied * 100 // total)) if total else None
+
+
+def _has_backup_folder(checkpoint: dict) -> bool:
+    path = checkpoint.get("snapshot_path")
+    return bool(path and os.path.isdir(io_path(Path(path))))
 
 
 def _format_date(value: datetime | None) -> str:

@@ -27,7 +27,7 @@ public sealed class BackupRunDialog : Form
 
     public BackupRun? Result { get; private set; }
 
-    public BackupRunDialog(BackupJob job, IBackupRunner runner, BackupRunCheckpoint? resumeCheckpoint = null)
+    public BackupRunDialog(BackupJob job, IBackupRunner runner, BackupRunCheckpoint? resumeCheckpoint, bool isResume)
     {
         _job = job;
         _runner = runner;
@@ -43,12 +43,12 @@ public sealed class BackupRunDialog : Form
         Font = new Font("맑은 고딕", 9.5f);
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        BuildLayout();
+        BuildLayout(isResume);
         Shown += async (_, _) => await StartRunAsync();
         FormClosing += HandleFormClosing;
     }
 
-    private void BuildLayout()
+    private void BuildLayout(bool isResume)
     {
         var outer = new TableLayoutPanel
         {
@@ -66,7 +66,7 @@ public sealed class BackupRunDialog : Form
         outer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         outer.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
 
-        _status.Text = _resumeCheckpoint is null ? "백업 준비 중..." : "중단된 백업 이어서 실행 중...";
+        _status.Text = isResume ? "중단된 백업 이어서 실행 중..." : "백업 준비 중...";
         _status.Dock = DockStyle.Fill;
         _status.Font = new Font("맑은 고딕", 11, FontStyle.Bold);
         _status.ForeColor = Palette.Text;
