@@ -32,6 +32,10 @@ py -3 .\build-installer.py
 
 The script installs the build-only PyInstaller package when needed, creates a single `LocalShareBackup.exe`, and creates `dist\LocalShareBackup-Python-Setup-0.2.0-win-x64.exe`. The installed PC does not need Python, PyInstaller, or any other Python package. The generated scheduled task calls the packaged exe directly.
 
+## Current status
+
+The Python build has the same user workflow as the C# version: compact dashboard, job grid, history grid with status colors and progress bars, row actions, and a styled resume choice dialog. Each run is recorded before copying starts. A missing snapshot disables resume, while a remaining snapshot is checked file by file and only missing or changed files are copied.
+
 ## Code layout
 
 - `local_share_backup/main.py`: interactive and scheduled entry points
