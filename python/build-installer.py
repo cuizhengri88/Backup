@@ -112,6 +112,7 @@ def main() -> int:
     package_directory = project_directory / "local_share_backup"
     entry_point = package_directory / "main.py"
     icon_path = project_directory / "app.ico"
+    manifest_path = project_directory / "app.manifest"
     build_directory = project_directory / "build" / "pyinstaller"
     executable_directory = build_directory / "dist"
     distribution_directory = project_directory / "dist"
@@ -140,6 +141,8 @@ def main() -> int:
         APP_NAME,
         "--icon",
         str(icon_path),
+        "--manifest",
+        str(manifest_path),
         "--add-data",
         f"{icon_path};.",
         "--paths",

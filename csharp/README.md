@@ -52,6 +52,8 @@ The current publish target is **Windows x64**. Confirm that the target is Window
 
 The app does not yet have a code-signing certificate, so SmartScreen or organization policy can treat the exe as unknown. A code signature can improve publisher identification, but it does not override an organization's execution policy.
 
+Backup I/O uses Windows extended-length paths for local and UNC folders, allowing deeply nested paths beyond the traditional `MAX_PATH` limit. Files that are moved or removed while a backup is running can still fail and are listed in the run log.
+
 You can also publish directly with the .NET CLI:
 
 ```powershell
@@ -79,6 +81,7 @@ The script publishes the app and creates `installer-output\LocalShareBackup-Setu
 - Retry inaccessible or changing files and record files that still fail
 - Register a daily run time with Windows Task Scheduler; the user must be logged in and the PC must be on and awake. Missed runs are skipped until the next day.
 - Show live progress, file counts, bytes copied, transfer speed, current file, and recent details
+- Minimize the app or backup progress window while a backup continues in the background
 - Save per-run detailed logs and view them later from run history
 - Write startup and unexpected error diagnostics to the installed app folder's `Logs\yyyy\MM\application-yyyy-MM-dd.log`
 

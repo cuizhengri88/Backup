@@ -27,8 +27,8 @@ public sealed class MainForm : Form
         Text = "로컬 백업 관리";
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? SystemIcons.Application;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(920, 580);
-        ClientSize = new Size(1080, 650);
+        MinimumSize = new Size(840, 520);
+        ClientSize = new Size(980, 600);
         BackColor = Palette.Canvas;
         ForeColor = Palette.Text;
         Font = new Font("맑은 고딕", 9.5f);
@@ -46,7 +46,7 @@ public sealed class MainForm : Form
         _shell.Padding = Padding.Empty;
         _shell.ColumnCount = 2;
         _shell.RowCount = 1;
-        _shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 205));
+        _shell.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 185));
         _shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         Controls.Add(_shell);
@@ -60,7 +60,7 @@ public sealed class MainForm : Form
         {
             Dock = DockStyle.Fill,
             BackColor = Palette.Sidebar,
-            Padding = new Padding(14, 14, 12, 12)
+            Padding = new Padding(12, 12, 10, 10)
         };
         var layout = new TableLayoutPanel
         {
@@ -71,9 +71,9 @@ public sealed class MainForm : Form
             Padding = Padding.Empty,
             BackColor = Palette.Sidebar
         };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
 
         var brand = new Panel { Dock = DockStyle.Fill, BackColor = Palette.Sidebar };
         var mark = new Label
@@ -137,9 +137,9 @@ public sealed class MainForm : Form
         var button = new Button
         {
             Text = "   " + text,
-            Width = 176,
-            Height = 38,
-            Margin = new Padding(0, 1, 0, 2),
+            Width = 160,
+            Height = 34,
+            Margin = new Padding(0, 1, 0, 1),
             TextAlign = ContentAlignment.MiddleLeft,
             FlatStyle = FlatStyle.Flat,
             BackColor = Palette.Sidebar,
@@ -162,10 +162,10 @@ public sealed class MainForm : Form
             ColumnCount = 1,
             RowCount = 2,
             BackColor = Palette.Canvas,
-            Padding = new Padding(22, 0, 22, 16),
+            Padding = new Padding(18, 0, 18, 12),
             Margin = Padding.Empty
         };
-        main.RowStyles.Add(new RowStyle(SizeType.Absolute, 78));
+        main.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
         main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var header = new Panel { Dock = DockStyle.Fill, BackColor = Palette.Canvas };
@@ -188,8 +188,19 @@ public sealed class MainForm : Form
         _newJobButton.Font = new Font("맑은 고딕", 9, FontStyle.Bold);
         _newJobButton.Cursor = Cursors.Hand;
         _newJobButton.Click += (_, _) => CreateJob();
-        header.Resize += (_, _) => _newJobButton.Location = new Point(header.ClientSize.Width - _newJobButton.Width, 20);
-        header.Controls.AddRange([_pageTitle, _pageSubtitle, _newJobButton]);
+
+        var minimizeButton = CreateButton("최소화", 82);
+        minimizeButton.Location = new Point(header.ClientSize.Width - minimizeButton.Width, 20);
+        minimizeButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        minimizeButton.Click += (_, _) => WindowState = FormWindowState.Minimized;
+
+        _newJobButton.Location = new Point(minimizeButton.Left - _newJobButton.Width - 8, 20);
+        header.Resize += (_, _) =>
+        {
+            minimizeButton.Location = new Point(header.ClientSize.Width - minimizeButton.Width, 20);
+            _newJobButton.Location = new Point(minimizeButton.Left - _newJobButton.Width - 8, 20);
+        };
+        header.Controls.AddRange([_pageTitle, _pageSubtitle, _newJobButton, minimizeButton]);
         main.Controls.Add(header, 0, 0);
 
         _pageHost.Dock = DockStyle.Fill;
@@ -245,7 +256,7 @@ public sealed class MainForm : Form
             Margin = Padding.Empty,
             Padding = Padding.Empty
         };
-        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 116));
+        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 104));
         page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var metrics = new TableLayoutPanel
@@ -287,7 +298,7 @@ public sealed class MainForm : Form
     private Control CreateRecentJobsCard()
     {
         var card = CreateCard();
-        card.Padding = new Padding(16);
+        card.Padding = new Padding(13, 10, 13, 10);
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -329,7 +340,7 @@ public sealed class MainForm : Form
     private static Control CreateBackupInfoCard()
     {
         var card = CreateCard();
-        card.Padding = new Padding(16);
+        card.Padding = new Padding(13, 10, 13, 10);
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,

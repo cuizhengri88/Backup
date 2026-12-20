@@ -12,7 +12,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from uuid import UUID, uuid4
 
-from .backup import RunControl, run_backup
+from .backup import RunControl, io_path, run_backup
 from .models import BackupJob, BackupRun, next_daily_run
 from .scheduler import WindowsTaskScheduler
 from .storage import BackupDataStore, log_directory
@@ -53,8 +53,8 @@ class BackupApplication(tk.Tk):
         self.nav_buttons: dict[str, tk.Button] = {}
 
         self.title("로컬 백업 관리")
-        self.geometry("1080x680")
-        self.minsize(920, 580)
+        self.geometry("980x620")
+        self.minsize(840, 520)
         self.configure(bg=BG)
         self.option_add("*Font", ("Malgun Gothic", 9))
         icon_path = Path(__file__).resolve().parents[1] / "app.ico"
@@ -70,7 +70,7 @@ class BackupApplication(tk.Tk):
     def _configure_styles(self) -> None:
         style = ttk.Style(self)
         style.theme_use("vista" if "vista" in style.theme_names() else "clam")
-        style.configure("Treeview", rowheight=34, background="white", fieldbackground="white", foreground=TEXT)
+        style.configure("Treeview", rowheight=29, background="white", fieldbackground="white", foreground=TEXT)
         style.configure("Treeview.Heading", background="#eef2f7", foreground=TEXT, font=("Malgun Gothic", 9, "bold"))
         style.map("Treeview", background=[("selected", "#dce9f8")], foreground=[("selected", TEXT)])
         style.configure("Horizontal.TProgressbar", troughcolor="#e7edf4", background=ACCENT)
@@ -78,11 +78,11 @@ class BackupApplication(tk.Tk):
     def _build_shell(self) -> None:
         shell = tk.Frame(self, bg=BG)
         shell.pack(fill="both", expand=True)
-        sidebar = tk.Frame(shell, bg=SIDEBAR, width=205)
+        sidebar = tk.Frame(shell, bg=SIDEBAR, width=185)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
         brand = tk.Frame(sidebar, bg=SIDEBAR)
-        brand.pack(fill="x", padx=15, pady=(18, 22))
+        brand.pack(fill="x", padx=13, pady=(14, 16))
         mark = tk.Label(brand, text="B", bg=ACCENT, fg="white", font=("Malgun Gothic", 16, "bold"), width=2, height=1)
         mark.pack(side="left", padx=(0, 10))
         labels = tk.Frame(brand, bg=SIDEBAR)
@@ -97,12 +97,12 @@ class BackupApplication(tk.Tk):
                 tk.Label(
                     sidebar, text=text, bg=SIDEBAR, fg="#9eaec3",
                     font=("Malgun Gothic", 8, "bold"),
-                ).pack(anchor="w", padx=20, pady=(12, 6))
+                ).pack(anchor="w", padx=18, pady=(9, 4))
             else:
                 button = tk.Button(
                     sidebar, text="   " + text, anchor="w", relief="flat", bd=0,
                     bg=SIDEBAR, fg="#9eaec3", activebackground=SIDEBAR_HOVER,
-                    activeforeground="white", padx=8, pady=8, cursor="hand2",
+                    activeforeground="white", padx=7, pady=6, cursor="hand2",
                     command=lambda page=text: self.navigate(page),
                 )
                 button.pack(fill="x", padx=12, pady=1)
@@ -114,23 +114,29 @@ class BackupApplication(tk.Tk):
         ).pack(side="bottom", anchor="w", padx=16, pady=(0, 14))
 
         main = tk.Frame(shell, bg=BG)
-        main.pack(side="left", fill="both", expand=True, padx=24)
-        header = tk.Frame(main, bg=BG, height=80)
+        main.pack(side="left", fill="both", expand=True, padx=18)
+        header = tk.Frame(main, bg=BG, height=68)
         header.pack(fill="x")
         header.pack_propagate(False)
         title_area = tk.Frame(header, bg=BG)
-        title_area.pack(side="left", fill="y", pady=12)
+        title_area.pack(side="left", fill="y", pady=8)
         self.page_title = tk.Label(title_area, text="", bg=BG, fg=TEXT, font=("Malgun Gothic", 17, "bold"))
         self.page_title.pack(anchor="w")
         self.page_subtitle = tk.Label(title_area, text="", bg=BG, fg=MUTED)
         self.page_subtitle.pack(anchor="w", pady=(2, 0))
+        self.minimize_button = tk.Button(
+            header, text="최소화", bg="white", fg=TEXT, activebackground="#e9eff7",
+            relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=5, cursor="hand2", command=self.iconify,
+        )
+        self.minimize_button.pack(side="right", pady=16, padx=(6, 0))
         self.new_job_button = tk.Button(
             header, text="+  새 백업 작업", bg=ACCENT, fg="white", activebackground="#1d4d91",
-            activeforeground="white", relief="flat", padx=13, pady=8, cursor="hand2", command=self.create_job,
+            activeforeground="white", relief="flat", padx=10, pady=5, cursor="hand2", command=self.create_job,
         )
-        self.new_job_button.pack(side="right", pady=20)
+        self.new_job_button.pack(side="right", pady=16)
         self.page_host = tk.Frame(main, bg=BG)
-        self.page_host.pack(fill="both", expand=True, pady=(0, 18))
+        self.page_host.pack(fill="both", expand=True, pady=(0, 12))
 
     def navigate(self, page: str) -> None:
         self.current_page = page
@@ -141,7 +147,7 @@ class BackupApplication(tk.Tk):
             button.configure(bg=SIDEBAR_HOVER if selected else SIDEBAR, fg="white" if selected else "#9eaec3")
         self.new_job_button.pack_forget()
         if page in {"대시보드", "백업 작업"}:
-            self.new_job_button.pack(side="right", pady=20)
+            self.new_job_button.pack(side="right", pady=16)
         for child in self.page_host.winfo_children():
             child.destroy()
         self.jobs_tree = None
@@ -154,7 +160,7 @@ class BackupApplication(tk.Tk):
         latest = max(self.data.runs, key=lambda run: run.started_at, default=None)
         today_count = sum(run.started_at.date() == datetime.now().date() for run in self.data.runs)
         metrics = tk.Frame(self.page_host, bg=BG)
-        metrics.pack(fill="x", pady=(3, 12))
+        metrics.pack(fill="x", pady=(2, 8))
         values = [
             ("등록 작업", str(len(self.data.jobs)), "백업 작업 수"),
             ("오늘 실행", str(today_count), "오늘 시작한 백업"),
@@ -162,24 +168,24 @@ class BackupApplication(tk.Tk):
             ("저장 위치", "공유 폴더", "날짜 · 시간별 보관"),
         ]
         for column, (heading, value, detail) in enumerate(values):
-            card = self._card(metrics)
-            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 7, 7 if column < 3 else 0))
+            card = self._card(metrics, padding=(12, 10))
+            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 5, 5 if column < 3 else 0))
             tk.Label(card, text=heading, bg="white", fg=MUTED).pack(anchor="w")
             tk.Label(
                 card, text=value, bg="white", fg=TEXT,
-                font=("Malgun Gothic", 15, "bold"),
-            ).pack(anchor="w", pady=(9, 3))
+                font=("Malgun Gothic", 14, "bold"),
+            ).pack(anchor="w", pady=(6, 2))
             tk.Label(card, text=detail, bg="white", fg=MUTED, font=("Malgun Gothic", 8)).pack(anchor="w")
             metrics.grid_columnconfigure(column, weight=1)
 
         lower = tk.Frame(self.page_host, bg=BG)
         lower.pack(fill="both", expand=True)
-        recent = self._card(lower)
-        recent.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        recent = self._card(lower, padding=(14, 11))
+        recent.pack(side="left", fill="both", expand=True, padx=(0, 6))
         tk.Label(
             recent, text="백업 작업", bg="white", fg=TEXT,
             font=("Malgun Gothic", 11, "bold"),
-        ).pack(anchor="w", pady=(0, 12))
+        ).pack(anchor="w", pady=(0, 8))
         if self.data.jobs:
             tree = self._tree(recent, ("name", "status", "last"), ("작업 이름", "최근 상태", "최근 실행"))
             for job in self.data.jobs[:8]:
@@ -192,26 +198,26 @@ class BackupApplication(tk.Tk):
         else:
             self._empty(recent, "등록된 백업 작업이 없습니다", "새 작업을 추가하면 이곳에서 상태를 확인할 수 있습니다.")
 
-        policy = self._card(lower)
-        policy.pack(side="left", fill="y", padx=(8, 0))
+        policy = self._card(lower, padding=(14, 11))
+        policy.pack(side="left", fill="y", padx=(6, 0))
         tk.Label(
             policy, text="백업 정책", bg="white", fg=TEXT,
             font=("Malgun Gothic", 11, "bold"),
-        ).pack(anchor="w", pady=(0, 12))
+        ).pack(anchor="w", pady=(0, 8))
         for label, value in (("실행 방식", "실행마다 전체 스냅샷"), ("저장 구조", "날짜 폴더 / 시간 폴더"),
                              ("원본 삭제", "백업본은 보존"), ("예약 실행", "작업별 매일 지정 시각"), ("자동 정리", "사용 안 함")):
-            tk.Label(policy, text=label, bg="white", fg=MUTED, font=("Malgun Gothic", 8)).pack(anchor="w", pady=(8, 0))
+            tk.Label(policy, text=label, bg="white", fg=MUTED, font=("Malgun Gothic", 8)).pack(anchor="w", pady=(5, 0))
             tk.Label(policy, text=value, bg="white", fg=TEXT, font=("Malgun Gothic", 9, "bold")).pack(anchor="w")
 
     def _jobs_page(self) -> None:
         """Show registered jobs and their create, run, edit, and delete actions."""
         toolbar = tk.Frame(self.page_host, bg=BG)
-        toolbar.pack(fill="x", pady=(2, 10))
-        self._button(toolbar, "+ 새 작업", self.create_job, primary=True).pack(side="left", padx=(0, 7))
-        self._button(toolbar, "실행", self.run_selected).pack(side="left", padx=7)
-        self._button(toolbar, "편집", self.edit_selected).pack(side="left", padx=7)
-        self._button(toolbar, "삭제", self.delete_selected, danger=True).pack(side="left", padx=7)
-        card = self._card(self.page_host)
+        toolbar.pack(fill="x", pady=(2, 7))
+        self._button(toolbar, "+ 새 작업", self.create_job, primary=True).pack(side="left", padx=(0, 5))
+        self._button(toolbar, "실행", self.run_selected).pack(side="left", padx=5)
+        self._button(toolbar, "편집", self.edit_selected).pack(side="left", padx=5)
+        self._button(toolbar, "삭제", self.delete_selected, danger=True).pack(side="left", padx=5)
+        card = self._card(self.page_host, padding=(14, 11))
         card.pack(fill="both", expand=True)
         if not self.data.jobs:
             self._empty(card, "백업 작업이 없습니다", "새 작업을 만들어 원본 폴더와 공유 대상 폴더를 지정하세요.")
@@ -229,10 +235,10 @@ class BackupApplication(tk.Tk):
     def _history_page(self) -> None:
         """Show past snapshots and provide access to their folder and log."""
         toolbar = tk.Frame(self.page_host, bg=BG)
-        toolbar.pack(fill="x", pady=(2, 10))
+        toolbar.pack(fill="x", pady=(2, 7))
         self._button(toolbar, "백업 폴더 열기", self.open_snapshot).pack(side="left", padx=(0, 7))
-        self._button(toolbar, "상세 로그 보기", self.open_log).pack(side="left", padx=7)
-        card = self._card(self.page_host)
+        self._button(toolbar, "상세 로그 보기", self.open_log).pack(side="left", padx=5)
+        card = self._card(self.page_host, padding=(14, 11))
         card.pack(fill="both", expand=True)
         if not self.data.runs:
             self._empty(card, "실행 기록이 없습니다", "백업을 실행하면 날짜, 결과, 저장 경로가 여기에 표시됩니다.")
@@ -248,12 +254,12 @@ class BackupApplication(tk.Tk):
         tree.bind("<Double-1>", lambda _event: self.open_log())
 
     def _settings_page(self) -> None:
-        card = self._card(self.page_host)
+        card = self._card(self.page_host, padding=(14, 11))
         card.pack(fill="x", pady=4)
         tk.Label(
             card, text="저장 및 실행", bg="white", fg=TEXT,
             font=("Malgun Gothic", 12, "bold"),
-        ).pack(anchor="w", pady=(0, 12))
+        ).pack(anchor="w", pady=(0, 8))
         for heading, detail in (
             ("저장 구조", "공유 폴더 아래 작업명 / yyyy-MM-dd / HH-mm-ss 경로에 전체 스냅샷을 저장합니다."),
             ("원본 처리", "원본 파일은 수정하거나 삭제하지 않습니다."),
@@ -264,7 +270,7 @@ class BackupApplication(tk.Tk):
             tk.Label(
                 card, text=heading, bg="white", fg=TEXT,
                 font=("Malgun Gothic", 9, "bold"),
-            ).pack(anchor="w", pady=(10, 2))
+            ).pack(anchor="w", pady=(7, 2))
             tk.Label(card, text=detail, bg="white", fg=MUTED, wraplength=730, justify="left").pack(anchor="w")
 
     def create_job(self) -> None:
@@ -361,14 +367,18 @@ class BackupApplication(tk.Tk):
             messagebox.showerror("예약 등록 오류", f"작업 데이터는 저장했지만 예약 작업을 갱신하지 못했습니다.\n{exception}", parent=self)
         self.navigate(page)
 
-    def _card(self, parent: tk.Widget) -> tk.Frame:
-        return tk.Frame(parent, bg="white", highlightbackground=BORDER, highlightthickness=1, padx=16, pady=14)
+    def _card(self, parent: tk.Widget, padding: tuple[int, int] = (14, 11)) -> tk.Frame:
+        horizontal, vertical = padding
+        return tk.Frame(
+            parent, bg="white", highlightbackground=BORDER, highlightthickness=1,
+            padx=horizontal, pady=vertical,
+        )
 
     def _empty(self, parent: tk.Widget, title: str, detail: str) -> None:
         tk.Label(
             parent, text=title, bg="white", fg=TEXT,
             font=("Malgun Gothic", 11, "bold"),
-        ).pack(anchor="center", pady=(45, 8))
+        ).pack(anchor="center", pady=(24, 6))
         tk.Label(parent, text=detail, bg="white", fg=MUTED, wraplength=600).pack(anchor="center")
 
     def _tree(self, parent: tk.Widget, columns: tuple[str, ...], headings: tuple[str, ...]) -> ttk.Treeview:
@@ -390,7 +400,7 @@ class BackupApplication(tk.Tk):
         foreground = "white" if primary else DANGER if danger else TEXT
         return tk.Button(parent, text=text, command=command, bg=background, fg=foreground,
                          activebackground="#e9eff7", relief="flat", highlightbackground=BORDER,
-                         highlightthickness=1, padx=13, pady=7, cursor="hand2")
+                         highlightthickness=1, padx=10, pady=5, cursor="hand2")
 
 
 class JobDialog(tk.Toplevel):
@@ -401,14 +411,14 @@ class JobDialog(tk.Toplevel):
         self.existing = existing
         self.result: BackupJob | None = None
         self.title("백업 작업 편집" if existing else "백업 작업 만들기")
-        self.geometry("690x430")
+        self.geometry("580x340")
         self.resizable(False, False)
         self.configure(bg=BG)
         self.transient(parent)
         self.grab_set()
-        body = tk.Frame(self, bg=BG, padx=24, pady=20)
+        body = tk.Frame(self, bg=BG, padx=18, pady=12)
         body.pack(fill="both", expand=True)
-        tk.Label(body, text="로컬 폴더를 대상 폴더의 날짜·시간별 백업 위치에 복사합니다.", bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 14))
+        tk.Label(body, text="로컬 폴더를 대상 폴더의 날짜·시간별 백업 위치에 복사합니다.", bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 8))
         self.name = tk.StringVar(value=existing.name if existing else "")
         self.source = tk.StringVar(value=existing.source_path if existing else "")
         self.share = tk.StringVar(value=existing.share_path if existing else "")
@@ -419,7 +429,7 @@ class JobDialog(tk.Toplevel):
         self._path_entry(body, "로컬 원본 폴더", self.source)
         self._path_entry(body, "대상 폴더", self.share)
         schedule_row = tk.Frame(body, bg=BG)
-        schedule_row.pack(fill="x", pady=(8, 16))
+        schedule_row.pack(fill="x", pady=(6, 10))
         tk.Checkbutton(schedule_row, text="매일 지정 시각에 자동 백업", variable=self.schedule, bg=BG, fg=TEXT,
                        activebackground=BG, command=self._toggle_time).pack(side="left")
         tk.Label(schedule_row, text="실행 시각", bg=BG, fg=MUTED).pack(side="left", padx=(20, 8))
@@ -432,20 +442,29 @@ class JobDialog(tk.Toplevel):
             bg=BG,
             fg=MUTED,
             wraplength=600,
-        ).pack(anchor="w", pady=(0, 16))
+        ).pack(anchor="w", pady=(0, 10))
         buttons = tk.Frame(body, bg=BG)
         buttons.pack(side="bottom", anchor="e")
         BackupApplication._button(buttons, "취소", self.destroy).pack(side="right", padx=(8, 0))
         BackupApplication._button(buttons, "저장", self._save, primary=True).pack(side="right")
         self.bind("<Return>", lambda _event: self._save())
+        self._center_over_parent(parent, 580, 340)
+
+    def _center_over_parent(self, parent: BackupApplication, width: int, height: int) -> None:
+        """Place this modal over its owner instead of at the screen's top-left."""
+        parent.update_idletasks()
+        self.update_idletasks()
+        left = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
+        top = parent.winfo_rooty() + (parent.winfo_height() - height) // 2
+        self.geometry(f"{width}x{height}+{left}+{top}")
 
     @staticmethod
     def _entry(parent: tk.Widget, label: str, value: tk.StringVar) -> None:
-        tk.Label(parent, text=label, bg=BG, fg=TEXT, font=("Malgun Gothic", 9, "bold")).pack(anchor="w", pady=(7, 4))
+        tk.Label(parent, text=label, bg=BG, fg=TEXT, font=("Malgun Gothic", 9, "bold")).pack(anchor="w", pady=(5, 3))
         tk.Entry(parent, textvariable=value).pack(fill="x")
 
     def _path_entry(self, parent: tk.Widget, label: str, value: tk.StringVar) -> None:
-        tk.Label(parent, text=label, bg=BG, fg=TEXT, font=("Malgun Gothic", 9, "bold")).pack(anchor="w", pady=(10, 4))
+        tk.Label(parent, text=label, bg=BG, fg=TEXT, font=("Malgun Gothic", 9, "bold")).pack(anchor="w", pady=(6, 3))
         row = tk.Frame(parent, bg=BG)
         row.pack(fill="x")
         tk.Entry(row, textvariable=value).pack(side="left", fill="x", expand=True, padx=(0, 8))
@@ -469,10 +488,10 @@ class JobDialog(tk.Toplevel):
             return
         source = os.path.abspath(source_text)
         share = os.path.abspath(share_text)
-        if source.startswith("\\\\") or not os.path.isdir(source):
+        if source.startswith("\\\\") or not os.path.isdir(io_path(Path(source))):
             messagebox.showwarning("원본 폴더 확인", "원본은 존재하는 로컬 폴더를 선택하세요.", parent=self)
             return
-        if not os.path.isdir(share):
+        if not os.path.isdir(io_path(Path(share))):
             messagebox.showwarning(
                 "대상 폴더 확인",
                 "대상 폴더에 접근할 수 없습니다. 로컬 폴더 또는 인증된 네트워크 공유 경로와 권한을 확인하세요.",
@@ -480,9 +499,11 @@ class JobDialog(tk.Toplevel):
             )
             return
         try:
-            with tempfile.NamedTemporaryFile(dir=share, prefix=".local-share-backup-check-", delete=False) as probe:
+            with tempfile.NamedTemporaryFile(
+                dir=io_path(Path(share)), prefix=".local-share-backup-check-", delete=False
+            ) as probe:
                 probe_path = probe.name
-            os.unlink(probe_path)
+            os.unlink(io_path(Path(probe_path)))
         except OSError as exception:
             messagebox.showwarning(
                 "대상 폴더 권한 확인",
@@ -534,24 +555,24 @@ class BackupRunDialog(tk.Toplevel):
         self.last_speed_bytes = 0
         self.bytes_per_second = 0.0
         self.title(f"백업 실행 · {job.name}")
-        self.geometry("760x510")
+        self.geometry("700x460")
         self.resizable(True, True)
-        self.minsize(600, 380)
+        self.minsize(560, 350)
         self.configure(bg=BG)
         self.transient(parent)
         self.grab_set()
         self.protocol("WM_DELETE_WINDOW", self._close)
-        body = tk.Frame(self, bg=BG, padx=22, pady=18)
+        body = tk.Frame(self, bg=BG, padx=16, pady=12)
         body.pack(fill="both", expand=True)
         self.status = tk.Label(body, text="백업 준비 중...", bg=BG, fg=TEXT, font=("Malgun Gothic", 11, "bold"))
-        self.status.pack(anchor="w", pady=(0, 10))
+        self.status.pack(anchor="w", pady=(0, 7))
         self.progress = ttk.Progressbar(body, mode="indeterminate", maximum=100)
         self.progress.pack(fill="x", pady=(0, 8))
         self.progress.start(12)
         self.counts = tk.Label(body, text="파일 목록을 확인하고 있습니다.", bg=BG, fg=MUTED)
         self.counts.pack(anchor="w", pady=(0, 8))
         self.current_file = tk.Label(body, text="현재 파일: 준비 중", bg=BG, fg=TEXT, anchor="w")
-        self.current_file.pack(fill="x", pady=(0, 12))
+        self.current_file.pack(fill="x", pady=(0, 8))
         tk.Label(
             body, text="실시간 상세 로그", bg=BG, fg=MUTED,
             font=("Malgun Gothic", 8, "bold"),
@@ -564,7 +585,9 @@ class BackupRunDialog(tk.Toplevel):
         self.log.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         footer = tk.Frame(body, bg=BG)
-        footer.pack(fill="x", pady=(12, 0))
+        footer.pack(fill="x", pady=(8, 0))
+        self.minimize_button = BackupApplication._button(footer, "최소화", self.iconify)
+        self.minimize_button.pack(side="right", padx=(8, 0))
         self.stop_button = BackupApplication._button(footer, "중지", self.control.stop)
         self.stop_button.pack(side="right", padx=(8, 0))
         self.pause_button = BackupApplication._button(footer, "일시 중지", self._toggle_pause, primary=True)
@@ -692,8 +715,8 @@ class LogDialog(tk.Toplevel):
     def __init__(self, parent: BackupApplication, run: BackupRun, job_name: str) -> None:
         super().__init__(parent)
         self.title(f"상세 로그 · {job_name}")
-        self.geometry("880x540")
-        self.minsize(680, 400)
+        self.geometry("800x480")
+        self.minsize(620, 360)
         self.configure(bg=BG)
         self.transient(parent)
         self.grab_set()
@@ -701,8 +724,8 @@ class LogDialog(tk.Toplevel):
             f"{run.started_at:%Y-%m-%d %H:%M:%S}  ·  {STATUS_TEXT.get(run.status, run.status)}  ·  "
             f"복사 {run.copied_files:,}개 / 실패 {run.failed_files:,}개"
         )
-        tk.Label(self, text=heading, bg=BG, fg=TEXT, anchor="w", padx=14, pady=10).pack(fill="x")
-        frame = tk.Frame(self, bg=BG, padx=14)
+        tk.Label(self, text=heading, bg=BG, fg=TEXT, anchor="w", padx=12, pady=7).pack(fill="x")
+        frame = tk.Frame(self, bg=BG, padx=12)
         frame.pack(fill="both", expand=True)
         log = tk.Text(frame, wrap="none", state="normal", bg="white", fg=TEXT)
         scrollbar = ttk.Scrollbar(frame, orient="vertical", command=log.yview)

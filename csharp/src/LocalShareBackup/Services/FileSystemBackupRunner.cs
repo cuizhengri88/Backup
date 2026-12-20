@@ -38,14 +38,14 @@ public sealed class FileSystemBackupRunner : IBackupRunner
             var share = Path.GetFullPath(job.SharePath);
             logger.Write("INFO", $"원본: {source}");
             logger.Write("INFO", $"공유 대상: {share}");
-            if (!Directory.Exists(source))
+            if (!Directory.Exists(ToIoPath(source)))
                 throw new DirectoryNotFoundException($"원본 폴더를 찾을 수 없습니다: {source}");
 
             var jobFolder = Path.Combine(share, SanitizeFolderName(job.Name));
             var dateFolder = Path.Combine(jobFolder, startedAt.ToString("yyyy-MM-dd"));
-            Directory.CreateDirectory(dateFolder);
+            Directory.CreateDirectory(ToIoPath(dateFolder));
             snapshotPath = CreateUniqueSnapshotFolder(dateFolder, startedAt);
-            Directory.CreateDirectory(snapshotPath);
+            Directory.CreateDirectory(ToIoPath(snapshotPath));
             logger.Write("INFO", $"백업 폴더: {snapshotPath}");
 
             var (directories, files) = EnumerateSource(source, errors, token);
@@ -60,7 +60,7 @@ public sealed class FileSystemBackupRunner : IBackupRunner
             {
                 token.ThrowIfCancellationRequested();
                 var relativeDirectory = Path.GetRelativePath(source, directory);
-                Directory.CreateDirectory(Path.Combine(snapshotPath, relativeDirectory));
+                Directory.CreateDirectory(ToIoPath(Path.Combine(snapshotPath, relativeDirectory)));
             }
 
             for (var index = 0; index < files.Count; index++)
@@ -70,7 +70,7 @@ public sealed class FileSystemBackupRunner : IBackupRunner
                 var sourceFile = files[index];
                 var relativePath = Path.GetRelativePath(source, sourceFile);
                 var targetFile = Path.Combine(snapshotPath, relativePath);
-                Directory.CreateDirectory(Path.GetDirectoryName(targetFile)!);
+                Directory.CreateDirectory(ToIoPath(Path.GetDirectoryName(targetFile)!));
                 logger.Write("INFO", $"파일 복사 시작: {relativePath}");
                 var lastProgressAt = Environment.TickCount64;
 
@@ -176,7 +176,9 @@ public sealed class FileSystemBackupRunner : IBackupRunner
             IEnumerable<string> entries;
             try
             {
-                entries = Directory.EnumerateFileSystemEntries(current).ToArray();
+                entries = Directory.EnumerateFileSystemEntries(ToIoPath(current))
+                    .Select(FromIoPath)
+                    .ToArray();
             }
             catch (Exception exception)
             {
@@ -192,7 +194,7 @@ public sealed class FileSystemBackupRunner : IBackupRunner
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    var attributes = File.GetAttributes(entry);
+                    var attributes = File.GetAttributes(ToIoPath(entry));
                     if ((attributes & FileAttributes.ReparsePoint) != 0)
                     {
                         errors.Add($"{Path.GetRelativePath(source, entry)}: 링크 폴더/파일은 건너뛰었습니다.");
@@ -230,16 +232,19 @@ public sealed class FileSystemBackupRunner : IBackupRunner
         var temporaryPath = targetPath + ".lbackup-partial";
         try
         {
-            var sourceBefore = new FileInfo(sourcePath);
+            var sourceIoPath = ToIoPath(sourcePath);
+            var targetIoPath = ToIoPath(targetPath);
+            var temporaryIoPath = ToIoPath(temporaryPath);
+            var sourceBefore = new FileInfo(sourceIoPath);
             var initialLength = sourceBefore.Length;
             var initialModified = sourceBefore.LastWriteTimeUtc;
             long copied = 0;
 
             using (var source = new FileStream(
-                       sourcePath, FileMode.Open, FileAccess.Read,
+                       sourceIoPath, FileMode.Open, FileAccess.Read,
                        FileShare.ReadWrite | FileShare.Delete, BufferSize, FileOptions.SequentialScan))
             using (var destination = new FileStream(
-                       temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None,
+                       temporaryIoPath, FileMode.Create, FileAccess.Write, FileShare.None,
                        BufferSize, FileOptions.SequentialScan))
             {
                 var buffer = new byte[BufferSize];
@@ -254,19 +259,19 @@ public sealed class FileSystemBackupRunner : IBackupRunner
                 destination.Flush(flushToDisk: true);
             }
 
-            var sourceAfter = new FileInfo(sourcePath);
+            var sourceAfter = new FileInfo(sourceIoPath);
             if (copied != initialLength || sourceAfter.Length != initialLength ||
                 sourceAfter.LastWriteTimeUtc != initialModified)
                 throw new IOException("복사하는 동안 원본 파일이 변경되었습니다.");
 
-            File.SetLastWriteTimeUtc(temporaryPath, initialModified);
-            File.Move(temporaryPath, targetPath, overwrite: true);
+            File.SetLastWriteTimeUtc(temporaryIoPath, initialModified);
+            File.Move(temporaryIoPath, targetIoPath, overwrite: true);
             return copied;
         }
         finally
         {
-            if (File.Exists(temporaryPath))
-                File.Delete(temporaryPath);
+            if (File.Exists(ToIoPath(temporaryPath)))
+                File.Delete(ToIoPath(temporaryPath));
         }
     }
 
@@ -277,7 +282,7 @@ public sealed class FileSystemBackupRunner : IBackupRunner
         {
             try
             {
-                totalBytes = checked(totalBytes + new FileInfo(file).Length);
+                totalBytes = checked(totalBytes + new FileInfo(ToIoPath(file)).Length);
             }
             catch (Exception exception)
             {
@@ -292,9 +297,28 @@ public sealed class FileSystemBackupRunner : IBackupRunner
         var baseName = startedAt.ToString("HH-mm-ss");
         var candidate = Path.Combine(dateFolder, baseName);
         var suffix = 1;
-        while (Directory.Exists(candidate) || File.Exists(candidate))
+        while (Directory.Exists(ToIoPath(candidate)) || File.Exists(ToIoPath(candidate)))
             candidate = Path.Combine(dateFolder, $"{baseName}_{suffix++:00}");
         return candidate;
+    }
+
+    private static string ToIoPath(string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        if (!OperatingSystem.IsWindows() || fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+            return fullPath;
+        return fullPath.StartsWith(@"\\", StringComparison.Ordinal)
+            ? @"\\?\UNC\" + fullPath.TrimStart('\\')
+            : @"\\?\" + fullPath;
+    }
+
+    private static string FromIoPath(string path)
+    {
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            return @"\\" + path[8..];
+        if (path.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+            return path[4..];
+        return path;
     }
 
     private static string SanitizeFolderName(string name)

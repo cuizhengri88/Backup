@@ -73,16 +73,16 @@ def run_backup(job: BackupJob, control: RunControl, report) -> BackupRun:
 
     try:
         logger.write("INFO", f"백업 시작: {job.name}")
-        source = Path(job.source_path).resolve(strict=True)
-        share = Path(job.share_path)
-        if not source.is_dir():
+        source = Path(os.path.abspath(job.source_path))
+        share = Path(os.path.abspath(job.share_path))
+        if not os.path.isdir(_io_path(source)):
             raise NotADirectoryError(f"원본 폴더가 아닙니다: {source}")
 
         job_folder = share / _safe_folder_name(job.name)
         date_folder = job_folder / started_at.strftime("%Y-%m-%d")
-        date_folder.mkdir(parents=True, exist_ok=True)
+        os.makedirs(_io_path(date_folder), exist_ok=True)
         snapshot = _create_snapshot_folder(date_folder, started_at)
-        snapshot.mkdir()
+        os.mkdir(_io_path(snapshot))
         snapshot_path = str(snapshot)
         logger.write("INFO", f"백업 폴더: {snapshot}")
 
@@ -94,13 +94,14 @@ def run_backup(job: BackupJob, control: RunControl, report) -> BackupRun:
         report({"phase": "scan", "files": len(files), "bytes": total_bytes, "errors": len(errors)})
         for directory in directories:
             control.checkpoint()
-            (snapshot / directory.relative_to(source)).mkdir(parents=True, exist_ok=True)
+            target_directory = snapshot / directory.relative_to(source)
+            os.makedirs(_io_path(target_directory), exist_ok=True)
 
         for index, source_file in enumerate(files):
             control.checkpoint()
             relative_path = source_file.relative_to(source)
             target_file = snapshot / relative_path
-            target_file.parent.mkdir(parents=True, exist_ok=True)
+            os.makedirs(_io_path(target_file.parent), exist_ok=True)
             logger.write("INFO", f"파일 복사 시작: {relative_path}")
             copied = False
             for attempt in range(1, RETRY_COUNT + 1):
@@ -174,7 +175,7 @@ def _enumerate_source(source: Path, errors: list[str], control: RunControl) -> t
         control.checkpoint()
         current = pending.pop()
         try:
-            entries = list(os.scandir(current))
+            entries = list(os.scandir(_io_path(current)))
         except OSError as exception:
             if current == source:
                 raise
@@ -183,7 +184,7 @@ def _enumerate_source(source: Path, errors: list[str], control: RunControl) -> t
 
         for entry in entries:
             control.checkpoint()
-            path = Path(entry.path)
+            path = _from_io_path(Path(entry.path))
             try:
                 details = entry.stat(follow_symlinks=False)
                 reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -205,11 +206,11 @@ def _enumerate_source(source: Path, errors: list[str], control: RunControl) -> t
 def _copy_file(source: Path, target: Path, control: RunControl, report) -> int:
     """Copy to a temporary sibling, validate the source, then publish atomically."""
     temporary = target.with_name(target.name + ".lbackup-partial")
-    before = source.stat()
+    before = os.stat(_io_path(source))
     copied = 0
     last_reported_at = 0.0
     try:
-        with source.open("rb") as source_stream, temporary.open("wb") as target_stream:
+        with open(_io_path(source), "rb") as source_stream, open(_io_path(temporary), "wb") as target_stream:
             while True:
                 control.checkpoint()
                 chunk = source_stream.read(BUFFER_SIZE)
@@ -224,22 +225,23 @@ def _copy_file(source: Path, target: Path, control: RunControl, report) -> int:
             target_stream.flush()
             os.fsync(target_stream.fileno())
 
-        after = source.stat()
+        after = os.stat(_io_path(source))
         if copied != before.st_size or after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns:
             raise OSError("복사하는 동안 원본 파일이 변경되었습니다.")
-        os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
-        os.replace(temporary, target)
+        os.utime(_io_path(temporary), ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(_io_path(temporary), _io_path(target))
         return copied
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary_io_path = _io_path(temporary)
+        if os.path.exists(temporary_io_path):
+            os.unlink(temporary_io_path)
 
 
 def _get_total_bytes(files: list[Path], errors: list[str]) -> int:
     total = 0
     for file_path in files:
         try:
-            total += file_path.stat().st_size
+            total += os.stat(_io_path(file_path)).st_size
         except OSError as exception:
             errors.append(f"{file_path}: 파일 크기를 확인하지 못했습니다. {exception}")
     return total
@@ -249,7 +251,7 @@ def _create_snapshot_folder(date_folder: Path, started_at: datetime) -> Path:
     name = started_at.strftime("%H-%M-%S")
     candidate = date_folder / name
     suffix = 1
-    while candidate.exists():
+    while os.path.exists(_io_path(candidate)):
         candidate = date_folder / f"{name}_{suffix:02d}"
         suffix += 1
     return candidate
@@ -258,4 +260,29 @@ def _create_snapshot_folder(date_folder: Path, started_at: datetime) -> Path:
 def _safe_folder_name(name: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(".")
     return cleaned or "백업"
+
+
+def _io_path(path: Path) -> str:
+    """Use Win32 extended-length paths for filesystem calls on Windows."""
+    absolute = os.path.abspath(path)
+    if os.name != "nt" or absolute.startswith("\\\\?\\"):
+        return absolute
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute.lstrip("\\")
+    return "\\\\?\\" + absolute
+
+
+def io_path(path: Path) -> str:
+    """Return a Win32 extended-length path for GUI validation and copy I/O."""
+    return _io_path(path)
+
+
+def _from_io_path(path: Path) -> Path:
+    """Keep enumerated paths in normal form for relative-path calculations."""
+    value = str(path)
+    if value.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + value[8:])
+    if value.startswith("\\\\?\\"):
+        return Path(value[4:])
+    return path
 

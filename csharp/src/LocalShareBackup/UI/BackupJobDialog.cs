@@ -20,7 +20,7 @@ public sealed class BackupJobDialog : Form
         MinimizeBox = false;
         MaximizeBox = false;
         ShowInTaskbar = false;
-        ClientSize = new Size(700, 500);
+        ClientSize = new Size(640, 410);
         BackColor = Palette.Canvas;
         Font = new Font("맑은 고딕", 9.5f);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -28,16 +28,16 @@ public sealed class BackupJobDialog : Form
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(24, 18, 24, 18),
+            Padding = new Padding(20, 14, 20, 14),
             ColumnCount = 1,
             RowCount = 6,
             BackColor = Palette.Canvas
         };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var intro = new Label
@@ -280,21 +280,21 @@ public sealed class BackupJobDialog : Form
             var destination = Path.GetFullPath(destinationText);
             if (source.StartsWith(@"\\", StringComparison.Ordinal))
                 throw new ArgumentException("원본은 네트워크 공유가 아닌 로컬 폴더를 선택하세요.");
-            if (!Directory.Exists(source))
+            if (!Directory.Exists(ToIoPath(source)))
                 throw new DirectoryNotFoundException("원본 폴더가 존재하지 않습니다.");
-            if (!Directory.Exists(destination))
+            if (!Directory.Exists(ToIoPath(destination)))
                 throw new DirectoryNotFoundException("대상 폴더에 접근할 수 없습니다. 로컬 경로 또는 네트워크 공유 경로와 권한을 확인하세요.");
             var accessProbe = Path.Combine(destination, $".local-share-backup-check-{Guid.NewGuid():N}.tmp");
             try
             {
-                using (new FileStream(accessProbe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (new FileStream(ToIoPath(accessProbe), FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                 }
             }
             finally
             {
-                if (File.Exists(accessProbe))
-                    File.Delete(accessProbe);
+                if (File.Exists(ToIoPath(accessProbe)))
+                    File.Delete(ToIoPath(accessProbe));
             }
 
             var sourcePrefix = Path.EndsInDirectorySeparator(source) ? source : source + Path.DirectorySeparatorChar;
@@ -329,6 +329,16 @@ public sealed class BackupJobDialog : Form
     {
         var next = DateTime.Today.Add(time.ToTimeSpan());
         return next > DateTime.Now ? next : next.AddDays(1);
+    }
+
+    private static string ToIoPath(string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        if (!OperatingSystem.IsWindows() || fullPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+            return fullPath;
+        return fullPath.StartsWith(@"\\", StringComparison.Ordinal)
+            ? @"\\?\UNC\" + fullPath.TrimStart('\\')
+            : @"\\?\" + fullPath;
     }
 }
 

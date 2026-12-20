@@ -8,8 +8,8 @@ public sealed class BackupLogDialog : Form
     {
         Text = $"상세 로그 · {jobName}";
         StartPosition = FormStartPosition.CenterParent;
-        MinimumSize = new Size(700, 420);
-        ClientSize = new Size(900, 560);
+        MinimumSize = new Size(620, 360);
+        ClientSize = new Size(800, 480);
         BackColor = Palette.Canvas;
         Font = new Font("맑은 고딕", 9.5f);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -19,7 +19,7 @@ public sealed class BackupLogDialog : Form
             Dock = DockStyle.Fill,
             ColumnCount = 1,
             RowCount = 3,
-            Padding = new Padding(16),
+            Padding = new Padding(12),
             BackColor = Palette.Canvas
         };
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));

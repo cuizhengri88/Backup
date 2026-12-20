@@ -15,6 +15,7 @@ public sealed class BackupRunDialog : Form
     private readonly ProgressBar _progress = new();
     private readonly Button _pauseButton = new();
     private readonly Button _stopButton = new();
+    private readonly Button _minimizeButton = new();
     private readonly RichTextBox _liveLog = new();
     private readonly Stopwatch _speedClock = Stopwatch.StartNew();
     private long _lastSpeedBytes;
@@ -31,10 +32,10 @@ public sealed class BackupRunDialog : Form
         Text = $"백업 실행 · {job.Name}";
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
-        MinimizeBox = false;
+        MinimizeBox = true;
         MaximizeBox = false;
-        ShowInTaskbar = false;
-        ClientSize = new Size(780, 540);
+        ShowInTaskbar = true;
+        ClientSize = new Size(720, 480);
         BackColor = Palette.Canvas;
         Font = new Font("맑은 고딕", 9.5f);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -49,7 +50,7 @@ public sealed class BackupRunDialog : Form
         var outer = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(22, 18, 22, 18),
+            Padding = new Padding(16, 12, 16, 12),
             ColumnCount = 1,
             RowCount = 7,
             BackColor = Palette.Canvas
@@ -109,7 +110,7 @@ public sealed class BackupRunDialog : Form
             Margin = Padding.Empty
         };
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 205));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 300));
         var pathHint = new Label
         {
             Text = "공유 폴더에 날짜·시간별 백업 폴더를 만듭니다.",
@@ -125,6 +126,13 @@ public sealed class BackupRunDialog : Form
             WrapContents = false,
             Margin = Padding.Empty
         };
+        _minimizeButton.Text = "최소화";
+        _minimizeButton.Size = new Size(82, 36);
+        _minimizeButton.FlatStyle = FlatStyle.Flat;
+        _minimizeButton.BackColor = Color.White;
+        _minimizeButton.ForeColor = Palette.Text;
+        _minimizeButton.FlatAppearance.BorderColor = Palette.Border;
+        _minimizeButton.Click += (_, _) => WindowState = FormWindowState.Minimized;
         _stopButton.Text = "중지";
         _stopButton.Size = new Size(82, 36);
         _stopButton.FlatStyle = FlatStyle.Flat;
@@ -141,6 +149,7 @@ public sealed class BackupRunDialog : Form
         _pauseButton.Click += (_, _) => TogglePause();
         actions.Controls.Add(_stopButton);
         actions.Controls.Add(_pauseButton);
+        actions.Controls.Add(_minimizeButton);
         footer.Controls.Add(actions, 1, 0);
         outer.Controls.Add(footer, 0, 6);
         Controls.Add(outer);
