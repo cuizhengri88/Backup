@@ -1,0 +1,33 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+publish/
+
+# Installer and generated release files
+csharp/installer-output/
+
+# Python environments and generated build/cache files
+python/.venv/
+python/venv/
+python/build/
+python/dist/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+
+# Local backup data, logs, and temporary copy files
+**/backup-data.json
+**/backup-data.json.corrupt-*
+*.log
+*.tmp
+*.lbackup-partial
+
+# Operating system files
+Thumbs.db
+.DS_Store
+

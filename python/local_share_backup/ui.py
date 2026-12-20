@@ -1,0 +1,725 @@
+"""Tkinter dashboard, job editor, live run window, and log viewer."""
+
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import tkinter as tk
+from datetime import datetime, time
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from uuid import UUID, uuid4
+
+from .backup import RunControl, run_backup
+from .models import BackupJob, BackupRun, next_daily_run
+from .scheduler import WindowsTaskScheduler
+from .storage import BackupDataStore
+
+BG = "#f4f6f9"
+SIDEBAR = "#18273d"
+SIDEBAR_HOVER = "#273952"
+TEXT = "#222d3d"
+MUTED = "#647387"
+ACCENT = "#275dad"
+BORDER = "#d8dfe8"
+SUCCESS = "#1e754c"
+DANGER = "#ab3939"
+
+PAGE_COPY = {
+    "대시보드": "백업 작업과 최근 실행 현황을 관리합니다.",
+    "백업 작업": "작업을 만들고 실행 상태를 관리합니다.",
+    "실행 기록": "백업 시점과 결과를 확인합니다.",
+    "설정": "백업 저장 방식과 접근 권한을 확인합니다.",
+}
+STATUS_TEXT = {
+    "None": "실행 전", "Waiting": "대기 중", "Running": "실행 중", "Paused": "일시 중지",
+    "Completed": "완료", "CompletedWithErrors": "일부 실패", "Failed": "실패", "Stopped": "중지됨",
+}
+
+
+class BackupApplication(tk.Tk):
+    """Main window; each navigation page is built from the same saved data."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.store = BackupDataStore()
+        self.scheduler = WindowsTaskScheduler()
+        self.data = self.store.load()
+        self.current_page = "대시보드"
+        self.jobs_tree: ttk.Treeview | None = None
+        self.history_tree: ttk.Treeview | None = None
+        self.nav_buttons: dict[str, tk.Button] = {}
+
+        self.title("로컬 백업 관리")
+        self.geometry("1080x680")
+        self.minsize(920, 580)
+        self.configure(bg=BG)
+        self.option_add("*Font", ("Malgun Gothic", 9))
+        icon_path = Path(__file__).resolve().parents[1] / "app.ico"
+        if icon_path.exists():
+            try:
+                self.iconbitmap(str(icon_path))
+            except tk.TclError:
+                pass
+        self._configure_styles()
+        self._build_shell()
+        self.navigate("대시보드")
+
+    def _configure_styles(self) -> None:
+        style = ttk.Style(self)
+        style.theme_use("vista" if "vista" in style.theme_names() else "clam")
+        style.configure("Treeview", rowheight=34, background="white", fieldbackground="white", foreground=TEXT)
+        style.configure("Treeview.Heading", background="#eef2f7", foreground=TEXT, font=("Malgun Gothic", 9, "bold"))
+        style.map("Treeview", background=[("selected", "#dce9f8")], foreground=[("selected", TEXT)])
+        style.configure("Horizontal.TProgressbar", troughcolor="#e7edf4", background=ACCENT)
+
+    def _build_shell(self) -> None:
+        shell = tk.Frame(self, bg=BG)
+        shell.pack(fill="both", expand=True)
+        sidebar = tk.Frame(shell, bg=SIDEBAR, width=205)
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        brand = tk.Frame(sidebar, bg=SIDEBAR)
+        brand.pack(fill="x", padx=15, pady=(18, 22))
+        mark = tk.Label(brand, text="B", bg=ACCENT, fg="white", font=("Malgun Gothic", 16, "bold"), width=2, height=1)
+        mark.pack(side="left", padx=(0, 10))
+        labels = tk.Frame(brand, bg=SIDEBAR)
+        labels.pack(side="left", fill="y")
+        tk.Label(
+            labels, text="BACKUP MANAGER", bg=SIDEBAR, fg="#e2e9f3",
+            font=("Malgun Gothic", 8, "bold"),
+        ).pack(anchor="w", pady=(4, 2))
+        tk.Label(labels, text="로컬 폴더 백업", bg=SIDEBAR, fg="#9eaec3", font=("Malgun Gothic", 8)).pack(anchor="w")
+        for text in ("작업 공간", "대시보드", "백업 작업", "실행 기록", "환경 설정", "설정"):
+            if text in {"작업 공간", "환경 설정"}:
+                tk.Label(
+                    sidebar, text=text, bg=SIDEBAR, fg="#9eaec3",
+                    font=("Malgun Gothic", 8, "bold"),
+                ).pack(anchor="w", padx=20, pady=(12, 6))
+            else:
+                button = tk.Button(
+                    sidebar, text="   " + text, anchor="w", relief="flat", bd=0,
+                    bg=SIDEBAR, fg="#9eaec3", activebackground=SIDEBAR_HOVER,
+                    activeforeground="white", padx=8, pady=8, cursor="hand2",
+                    command=lambda page=text: self.navigate(page),
+                )
+                button.pack(fill="x", padx=12, pady=1)
+                self.nav_buttons[text] = button
+        tk.Frame(sidebar, bg="#38485e", height=1).pack(side="bottom", fill="x", padx=14, pady=(0, 12))
+        tk.Label(
+            sidebar, text="로컬 백업  ·  Python", bg=SIDEBAR, fg="#9eaec3",
+            font=("Malgun Gothic", 8),
+        ).pack(side="bottom", anchor="w", padx=16, pady=(0, 14))
+
+        main = tk.Frame(shell, bg=BG)
+        main.pack(side="left", fill="both", expand=True, padx=24)
+        header = tk.Frame(main, bg=BG, height=80)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        title_area = tk.Frame(header, bg=BG)
+        title_area.pack(side="left", fill="y", pady=12)
+        self.page_title = tk.Label(title_area, text="", bg=BG, fg=TEXT, font=("Malgun Gothic", 17, "bold"))
+        self.page_title.pack(anchor="w")
+        self.page_subtitle = tk.Label(title_area, text="", bg=BG, fg=MUTED)
+        self.page_subtitle.pack(anchor="w", pady=(2, 0))
+        self.new_job_button = tk.Button(
+            header, text="+  새 백업 작업", bg=ACCENT, fg="white", activebackground="#1d4d91",
+            activeforeground="white", relief="flat", padx=13, pady=8, cursor="hand2", command=self.create_job,
+        )
+        self.new_job_button.pack(side="right", pady=20)
+        self.page_host = tk.Frame(main, bg=BG)
+        self.page_host.pack(fill="both", expand=True, pady=(0, 18))
+
+    def navigate(self, page: str) -> None:
+        self.current_page = page
+        self.page_title.configure(text={"설정": "환경 설정"}.get(page, page))
+        self.page_subtitle.configure(text=PAGE_COPY[page])
+        for name, button in self.nav_buttons.items():
+            selected = name == page
+            button.configure(bg=SIDEBAR_HOVER if selected else SIDEBAR, fg="white" if selected else "#9eaec3")
+        self.new_job_button.pack_forget()
+        if page in {"대시보드", "백업 작업"}:
+            self.new_job_button.pack(side="right", pady=20)
+        for child in self.page_host.winfo_children():
+            child.destroy()
+        self.jobs_tree = None
+        self.history_tree = None
+        {"대시보드": self._dashboard, "백업 작업": self._jobs_page,
+         "실행 기록": self._history_page, "설정": self._settings_page}[page]()
+
+    def _dashboard(self) -> None:
+        """Show quick totals, recent jobs, and the current backup policy."""
+        latest = max(self.data.runs, key=lambda run: run.started_at, default=None)
+        today_count = sum(run.started_at.date() == datetime.now().date() for run in self.data.runs)
+        metrics = tk.Frame(self.page_host, bg=BG)
+        metrics.pack(fill="x", pady=(3, 12))
+        values = [
+            ("등록 작업", str(len(self.data.jobs)), "백업 작업 수"),
+            ("오늘 실행", str(today_count), "오늘 시작한 백업"),
+            ("최근 결과", STATUS_TEXT.get(latest.status, "—") if latest else "—", "마지막 실행"),
+            ("저장 위치", "공유 폴더", "날짜 · 시간별 보관"),
+        ]
+        for column, (heading, value, detail) in enumerate(values):
+            card = self._card(metrics)
+            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 7, 7 if column < 3 else 0))
+            tk.Label(card, text=heading, bg="white", fg=MUTED).pack(anchor="w")
+            tk.Label(
+                card, text=value, bg="white", fg=TEXT,
+                font=("Malgun Gothic", 15, "bold"),
+            ).pack(anchor="w", pady=(9, 3))
+            tk.Label(card, text=detail, bg="white", fg=MUTED, font=("Malgun Gothic", 8)).pack(anchor="w")
+            metrics.grid_columnconfigure(column, weight=1)
+
+        lower = tk.Frame(self.page_host, bg=BG)
+        lower.pack(fill="both", expand=True)
+        recent = self._card(lower)
+        recent.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        tk.Label(
+            recent, text="백업 작업", bg="white", fg=TEXT,
+            font=("Malgun Gothic", 11, "bold"),
+        ).pack(anchor="w", pady=(0, 12))
+        if self.data.jobs:
+            tree = self._tree(recent, ("name", "status", "last"), ("작업 이름", "최근 상태", "최근 실행"))
+            for job in self.data.jobs[:8]:
+                tree.insert("", "end", values=(
+                    job.name,
+                    STATUS_TEXT.get(job.last_run_status, job.last_run_status),
+                    _format_date(job.last_run_at),
+                ))
+            tree.bind("<Double-1>", lambda _event: self.navigate("백업 작업"))
+        else:
+            self._empty(recent, "등록된 백업 작업이 없습니다", "새 작업을 추가하면 이곳에서 상태를 확인할 수 있습니다.")
+
+        policy = self._card(lower)
+        policy.pack(side="left", fill="y", padx=(8, 0))
+        tk.Label(
+            policy, text="백업 정책", bg="white", fg=TEXT,
+            font=("Malgun Gothic", 11, "bold"),
+        ).pack(anchor="w", pady=(0, 12))
+        for label, value in (("실행 방식", "실행마다 전체 스냅샷"), ("저장 구조", "날짜 폴더 / 시간 폴더"),
+                             ("원본 삭제", "백업본은 보존"), ("예약 실행", "작업별 매일 지정 시각"), ("자동 정리", "사용 안 함")):
+            tk.Label(policy, text=label, bg="white", fg=MUTED, font=("Malgun Gothic", 8)).pack(anchor="w", pady=(8, 0))
+            tk.Label(policy, text=value, bg="white", fg=TEXT, font=("Malgun Gothic", 9, "bold")).pack(anchor="w")
+
+    def _jobs_page(self) -> None:
+        """Show registered jobs and their create, run, edit, and delete actions."""
+        toolbar = tk.Frame(self.page_host, bg=BG)
+        toolbar.pack(fill="x", pady=(2, 10))
+        self._button(toolbar, "+ 새 작업", self.create_job, primary=True).pack(side="left", padx=(0, 7))
+        self._button(toolbar, "실행", self.run_selected).pack(side="left", padx=7)
+        self._button(toolbar, "편집", self.edit_selected).pack(side="left", padx=7)
+        self._button(toolbar, "삭제", self.delete_selected, danger=True).pack(side="left", padx=7)
+        card = self._card(self.page_host)
+        card.pack(fill="both", expand=True)
+        if not self.data.jobs:
+            self._empty(card, "백업 작업이 없습니다", "새 작업을 만들어 원본 폴더와 공유 대상 폴더를 지정하세요.")
+            return
+        tree = self._tree(card, ("name", "source", "share", "schedule", "status", "last"),
+                          ("작업 이름", "로컬 원본 폴더", "공유 대상 폴더", "예약", "최근 상태", "최근 실행"))
+        self.jobs_tree = tree
+        for job in self.data.jobs:
+            schedule = f"매일 {job.daily_run_time:%H:%M}" if job.schedule_enabled and job.daily_run_time else "없음"
+            tree.insert("", "end", iid=str(job.id), values=(job.name, job.source_path, job.share_path,
+                        schedule, STATUS_TEXT.get(job.last_run_status, job.last_run_status),
+                        _format_date(job.last_run_at)))
+        tree.bind("<Double-1>", lambda _event: self.edit_selected())
+
+    def _history_page(self) -> None:
+        """Show past snapshots and provide access to their folder and log."""
+        toolbar = tk.Frame(self.page_host, bg=BG)
+        toolbar.pack(fill="x", pady=(2, 10))
+        self._button(toolbar, "백업 폴더 열기", self.open_snapshot).pack(side="left", padx=(0, 7))
+        self._button(toolbar, "상세 로그 보기", self.open_log).pack(side="left", padx=7)
+        card = self._card(self.page_host)
+        card.pack(fill="both", expand=True)
+        if not self.data.runs:
+            self._empty(card, "실행 기록이 없습니다", "백업을 실행하면 날짜, 결과, 저장 경로가 여기에 표시됩니다.")
+            return
+        tree = self._tree(card, ("started", "job", "status", "files", "failures", "path"),
+                          ("시작 시각", "작업", "결과", "복사 파일", "실패 파일", "백업 폴더"))
+        self.history_tree = tree
+        jobs = {job.id: job.name for job in self.data.jobs}
+        for run in sorted(self.data.runs, key=lambda item: item.started_at, reverse=True):
+            tree.insert("", "end", iid=str(run.id), values=(run.started_at.strftime("%Y-%m-%d %H:%M:%S"),
+                        jobs.get(run.job_id, "삭제된 작업"), STATUS_TEXT.get(run.status, run.status),
+                        run.copied_files, run.failed_files, run.snapshot_path))
+        tree.bind("<Double-1>", lambda _event: self.open_log())
+
+    def _settings_page(self) -> None:
+        card = self._card(self.page_host)
+        card.pack(fill="x", pady=4)
+        tk.Label(
+            card, text="저장 및 실행", bg="white", fg=TEXT,
+            font=("Malgun Gothic", 12, "bold"),
+        ).pack(anchor="w", pady=(0, 12))
+        for heading, detail in (
+            ("저장 구조", "공유 폴더 아래 작업명 / yyyy-MM-dd / HH-mm-ss 경로에 전체 스냅샷을 저장합니다."),
+            ("원본 처리", "원본 파일은 수정하거나 삭제하지 않습니다."),
+            ("예약 실행", "Windows 작업 스케줄러에서 현재 로그인 계정으로 실행합니다."),
+            ("작업 데이터", str(self.store.path)),
+            ("상세 로그", str(self.store.directory / "Logs")),
+        ):
+            tk.Label(
+                card, text=heading, bg="white", fg=TEXT,
+                font=("Malgun Gothic", 9, "bold"),
+            ).pack(anchor="w", pady=(10, 2))
+            tk.Label(card, text=detail, bg="white", fg=MUTED, wraplength=730, justify="left").pack(anchor="w")
+
+    def create_job(self) -> None:
+        self._show_job_dialog()
+
+    def edit_selected(self) -> None:
+        job = self._selected_job()
+        if job:
+            self._show_job_dialog(job)
+
+    def _show_job_dialog(self, existing: BackupJob | None = None) -> None:
+        dialog = JobDialog(self, existing)
+        self.wait_window(dialog)
+        if dialog.result is None:
+            return
+        if existing:
+            index = self.data.jobs.index(existing)
+            self.data.jobs[index] = dialog.result
+        else:
+            self.data.jobs.append(dialog.result)
+        self._save_and_refresh("백업 작업", dialog.result)
+
+    def delete_selected(self) -> None:
+        job = self._selected_job()
+        if job is None:
+            messagebox.showinfo("작업 선택", "삭제할 백업 작업을 선택하세요.", parent=self)
+            return
+        if not messagebox.askyesno("작업 삭제", f"'{job.name}' 작업을 삭제할까요?\n기존 백업 파일과 실행 기록은 보존됩니다.", parent=self):
+            return
+        self.data.jobs.remove(job)
+        self._save_and_refresh("백업 작업", removed_schedule_id=job.id)
+
+    def run_selected(self) -> None:
+        job = self._selected_job()
+        if job is None:
+            messagebox.showinfo("작업 선택", "실행할 백업 작업을 선택하세요.", parent=self)
+            return
+        run_dialog = BackupRunDialog(self, job)
+        self.wait_window(run_dialog)
+        if run_dialog.result:
+            result = run_dialog.result
+            self.data.runs.append(result)
+            job.last_run_at = result.started_at
+            job.last_run_status = result.status
+            if job.schedule_enabled and job.daily_run_time:
+                job.next_run_at = next_daily_run(job.daily_run_time)
+            self._save_and_refresh(self.current_page)
+
+    def _selected_job(self) -> BackupJob | None:
+        if self.jobs_tree is None or not self.jobs_tree.selection():
+            return None
+        selected_id = self.jobs_tree.selection()[0]
+        return next((job for job in self.data.jobs if str(job.id) == selected_id), None)
+
+    def open_snapshot(self) -> None:
+        run = self._selected_run()
+        if run is None:
+            messagebox.showinfo("기록 선택", "열 백업 폴더가 있는 실행 기록을 선택하세요.", parent=self)
+        elif not run.snapshot_path or not os.path.isdir(run.snapshot_path):
+            messagebox.showerror("폴더 확인", "백업 폴더에 접근할 수 없습니다.", parent=self)
+        else:
+            os.startfile(run.snapshot_path)
+
+    def open_log(self) -> None:
+        run = self._selected_run()
+        if run is None:
+            messagebox.showinfo("기록 선택", "상세 로그를 확인할 실행 기록을 선택하세요.", parent=self)
+            return
+        LogDialog(self, run, next((job.name for job in self.data.jobs if job.id == run.job_id), "삭제된 작업"))
+
+    def _selected_run(self) -> BackupRun | None:
+        if self.history_tree is None or not self.history_tree.selection():
+            return None
+        selected_id = self.history_tree.selection()[0]
+        return next((run for run in self.data.runs if str(run.id) == selected_id), None)
+
+    def _save_and_refresh(
+        self,
+        page: str,
+        schedule_job: BackupJob | None = None,
+        removed_schedule_id: UUID | None = None,
+    ) -> None:
+        try:
+            self.store.save(self.data)
+        except Exception as exception:
+            messagebox.showerror("저장 오류", f"변경 사항을 저장하지 못했습니다.\n{exception}", parent=self)
+            return
+        try:
+            if removed_schedule_id:
+                self.scheduler.remove(removed_schedule_id)
+            elif schedule_job:
+                self.scheduler.sync(schedule_job)
+        except Exception as exception:
+            messagebox.showerror("예약 등록 오류", f"작업 데이터는 저장했지만 예약 작업을 갱신하지 못했습니다.\n{exception}", parent=self)
+        self.navigate(page)
+
+    def _card(self, parent: tk.Widget) -> tk.Frame:
+        return tk.Frame(parent, bg="white", highlightbackground=BORDER, highlightthickness=1, padx=16, pady=14)
+
+    def _empty(self, parent: tk.Widget, title: str, detail: str) -> None:
+        tk.Label(
+            parent, text=title, bg="white", fg=TEXT,
+            font=("Malgun Gothic", 11, "bold"),
+        ).pack(anchor="center", pady=(45, 8))
+        tk.Label(parent, text=detail, bg="white", fg=MUTED, wraplength=600).pack(anchor="center")
+
+    def _tree(self, parent: tk.Widget, columns: tuple[str, ...], headings: tuple[str, ...]) -> ttk.Treeview:
+        frame = tk.Frame(parent, bg="white")
+        frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for column, heading in zip(columns, headings):
+            tree.heading(column, text=heading)
+            tree.column(column, width=130, minwidth=80, anchor="w", stretch=True)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        return tree
+
+    @staticmethod
+    def _button(parent: tk.Widget, text: str, command, primary: bool = False, danger: bool = False) -> tk.Button:
+        background = ACCENT if primary else "white"
+        foreground = "white" if primary else DANGER if danger else TEXT
+        return tk.Button(parent, text=text, command=command, bg=background, fg=foreground,
+                         activebackground="#e9eff7", relief="flat", highlightbackground=BORDER,
+                         highlightthickness=1, padx=13, pady=7, cursor="hand2")
+
+
+class JobDialog(tk.Toplevel):
+    """Create or edit a job after validating the local source and UNC share."""
+
+    def __init__(self, parent: BackupApplication, existing: BackupJob | None) -> None:
+        super().__init__(parent)
+        self.existing = existing
+        self.result: BackupJob | None = None
+        self.title("백업 작업 편집" if existing else "백업 작업 만들기")
+        self.geometry("690x430")
+        self.resizable(False, False)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.grab_set()
+        body = tk.Frame(self, bg=BG, padx=24, pady=20)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="로컬 폴더를 공유 폴더의 날짜·시간별 백업 위치에 복사합니다.", bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 14))
+        self.name = tk.StringVar(value=existing.name if existing else "")
+        self.source = tk.StringVar(value=existing.source_path if existing else "")
+        self.share = tk.StringVar(value=existing.share_path if existing else "")
+        self.schedule = tk.BooleanVar(value=existing.schedule_enabled if existing else False)
+        default_time = existing.daily_run_time.strftime("%H:%M") if existing and existing.daily_run_time else "02:00"
+        self.run_time = tk.StringVar(value=default_time)
+        self._entry(body, "작업 이름", self.name)
+        self._path_entry(body, "로컬 원본 폴더", self.source)
+        self._path_entry(body, "공유 대상 폴더", self.share)
+        schedule_row = tk.Frame(body, bg=BG)
+        schedule_row.pack(fill="x", pady=(8, 16))
+        tk.Checkbutton(schedule_row, text="매일 지정 시각에 자동 백업", variable=self.schedule, bg=BG, fg=TEXT,
+                       activebackground=BG, command=self._toggle_time).pack(side="left")
+        tk.Label(schedule_row, text="실행 시각", bg=BG, fg=MUTED).pack(side="left", padx=(20, 8))
+        self.time_entry = tk.Entry(schedule_row, textvariable=self.run_time, width=8)
+        self.time_entry.pack(side="left")
+        self._toggle_time()
+        tk.Label(
+            body,
+            text="예약은 현재 로그인 계정으로 Windows 작업 스케줄러에 등록됩니다.",
+            bg=BG,
+            fg=MUTED,
+            wraplength=600,
+        ).pack(anchor="w", pady=(0, 16))
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(side="bottom", anchor="e")
+        BackupApplication._button(buttons, "취소", self.destroy).pack(side="right", padx=(8, 0))
+        BackupApplication._button(buttons, "저장", self._save, primary=True).pack(side="right")
+        self.bind("<Return>", lambda _event: self._save())
+
+    @staticmethod
+    def _entry(parent: tk.Widget, label: str, value: tk.StringVar) -> None:
+        tk.Label(parent, text=label, bg=BG, fg=TEXT, font=("Malgun Gothic", 9, "bold")).pack(anchor="w", pady=(7, 4))
+        tk.Entry(parent, textvariable=value).pack(fill="x")
+
+    def _path_entry(self, parent: tk.Widget, label: str, value: tk.StringVar) -> None:
+        tk.Label(parent, text=label, bg=BG, fg=TEXT, font=("Malgun Gothic", 9, "bold")).pack(anchor="w", pady=(10, 4))
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x")
+        tk.Entry(row, textvariable=value).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tk.Button(row, text="찾아보기", command=lambda: self._browse(value), padx=9).pack(side="right")
+
+    @staticmethod
+    def _browse(value: tk.StringVar) -> None:
+        selected = filedialog.askdirectory(title="폴더 선택", initialdir=value.get() or os.path.expanduser("~"))
+        if selected:
+            value.set(selected)
+
+    def _toggle_time(self) -> None:
+        self.time_entry.configure(state="normal" if self.schedule.get() else "disabled")
+
+    def _save(self) -> None:
+        name = self.name.get().strip()
+        source_text = self.source.get().strip()
+        share_text = self.share.get().strip()
+        if not name or not source_text or not share_text:
+            messagebox.showwarning("입력 확인", "작업 이름, 원본 폴더, 공유 대상 폴더를 모두 입력하세요.", parent=self)
+            return
+        source = os.path.abspath(source_text)
+        share = os.path.abspath(share_text)
+        if source.startswith("\\\\") or not os.path.isdir(source):
+            messagebox.showwarning("원본 폴더 확인", "원본은 존재하는 로컬 폴더를 선택하세요.", parent=self)
+            return
+        if not share.startswith("\\\\") or not os.path.isdir(share):
+            messagebox.showwarning("공유 폴더 확인", "공유 대상은 접근 가능한 \\\\서버\\공유 형식의 경로를 입력하세요.", parent=self)
+            return
+        source_prefix = os.path.normcase(os.path.join(source, ""))
+        if os.path.normcase(share) == os.path.normcase(source) or os.path.normcase(share).startswith(source_prefix):
+            messagebox.showwarning("경로 확인", "백업 대상은 원본 폴더와 원본 내부 경로로 지정할 수 없습니다.", parent=self)
+            return
+        run_time = None
+        if self.schedule.get():
+            try:
+                run_time = time.fromisoformat(self.run_time.get().strip())
+            except ValueError:
+                messagebox.showwarning("시각 확인", "실행 시각을 HH:MM 형식으로 입력하세요.", parent=self)
+                return
+
+        if self.existing:
+            job = self.existing
+            job.name = name
+            job.source_path = source
+            job.share_path = share
+            job.schedule_enabled = self.schedule.get()
+            job.daily_run_time = run_time
+            job.next_run_at = next_daily_run(run_time) if run_time else None
+        else:
+            job = BackupJob(
+                id=uuid4(), name=name, source_path=source, share_path=share,
+                schedule_enabled=self.schedule.get(), daily_run_time=run_time,
+                next_run_at=next_daily_run(run_time) if run_time else None,
+            )
+        self.result = job
+        self.destroy()
+
+
+class BackupRunDialog(tk.Toplevel):
+    """Keep Tk widgets on the UI thread while the backup runs in a worker."""
+
+    def __init__(self, parent: BackupApplication, job: BackupJob) -> None:
+        super().__init__(parent)
+        self.job = job
+        self.control = RunControl.create()
+        self.events: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.result: BackupRun | None = None
+        self.finished = False
+        self.speed_clock = datetime.now()
+        self.last_speed_bytes = 0
+        self.bytes_per_second = 0.0
+        self.title(f"백업 실행 · {job.name}")
+        self.geometry("760x510")
+        self.resizable(True, True)
+        self.minsize(600, 380)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        body = tk.Frame(self, bg=BG, padx=22, pady=18)
+        body.pack(fill="both", expand=True)
+        self.status = tk.Label(body, text="백업 준비 중...", bg=BG, fg=TEXT, font=("Malgun Gothic", 11, "bold"))
+        self.status.pack(anchor="w", pady=(0, 10))
+        self.progress = ttk.Progressbar(body, mode="indeterminate", maximum=100)
+        self.progress.pack(fill="x", pady=(0, 8))
+        self.progress.start(12)
+        self.counts = tk.Label(body, text="파일 목록을 확인하고 있습니다.", bg=BG, fg=MUTED)
+        self.counts.pack(anchor="w", pady=(0, 8))
+        self.current_file = tk.Label(body, text="현재 파일: 준비 중", bg=BG, fg=TEXT, anchor="w")
+        self.current_file.pack(fill="x", pady=(0, 12))
+        tk.Label(
+            body, text="실시간 상세 로그", bg=BG, fg=MUTED,
+            font=("Malgun Gothic", 8, "bold"),
+        ).pack(anchor="w", pady=(0, 5))
+        log_frame = tk.Frame(body, bg="white")
+        log_frame.pack(fill="both", expand=True)
+        self.log = tk.Text(log_frame, height=12, wrap="none", state="disabled", bg="white", fg=TEXT)
+        scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=scrollbar.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        footer = tk.Frame(body, bg=BG)
+        footer.pack(fill="x", pady=(12, 0))
+        self.stop_button = BackupApplication._button(footer, "중지", self.control.stop)
+        self.stop_button.pack(side="right", padx=(8, 0))
+        self.pause_button = BackupApplication._button(footer, "일시 중지", self._toggle_pause, primary=True)
+        self.pause_button.pack(side="right")
+
+        threading.Thread(target=self._worker, daemon=True).start()
+        self.after(100, self._poll)
+
+    def _worker(self) -> None:
+        # Queue events so the worker never touches Tk widgets directly.
+        result = run_backup(self.job, self.control, lambda progress: self.events.put(("progress", progress)))
+        self.events.put(("done", result))
+
+    def _poll(self) -> None:
+        while True:
+            try:
+                kind, payload = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "progress":
+                self._update_progress(payload)
+            else:
+                self._finish(payload)
+                return
+        self.after(100, self._poll)
+
+    def _update_progress(self, progress: dict) -> None:
+        phase = progress["phase"]
+        if phase == "scan":
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+            self.append_log("INFO", f"파일 검색 완료: {progress['files']:,}개 파일, {progress['bytes']:,}바이트")
+            self.counts.configure(text="파일 검색 완료 · 백업 준비 중")
+            return
+        if phase == "retry":
+            self.append_log("WARN", f"복사 재시도 {progress['attempt']}: {progress['file']} — {progress['error']}")
+            self.current_file.configure(text=f"복사 재시도 중: {progress['file']}")
+            self.status.configure(text="파일 복사 재시도 중...")
+            return
+
+        if progress["total_bytes"]:
+            percent = progress["copied_bytes"] * 100 / progress["total_bytes"]
+        elif progress["total_files"]:
+            percent = progress["completed_files"] * 100 / progress["total_files"]
+        else:
+            percent = 0
+        now = datetime.now()
+        elapsed = (now - self.speed_clock).total_seconds()
+        if elapsed >= 0.5:
+            self.bytes_per_second = (progress["copied_bytes"] - self.last_speed_bytes) / elapsed
+            self.last_speed_bytes = progress["copied_bytes"]
+            self.speed_clock = now
+        self.progress.configure(value=percent)
+        counts_text = (
+            f"{percent:.1f}%  ·  파일 {progress['completed_files']:,}/{progress['total_files']:,}  ·  "
+            f"실패 {progress['failed_files']}  ·  {_format_size(progress['copied_bytes'])} / "
+            f"{_format_size(progress['total_bytes'])}  ·  {_format_size(int(self.bytes_per_second))}/초"
+        )
+        self.counts.configure(text=counts_text)
+        self.current_file.configure(text=f"현재 파일: {progress['file']}")
+        self.status.configure(text="일시 중지됨" if self.control.paused else "백업 중...")
+        if phase == "file_done":
+            level = "INFO" if progress["success"] else "ERROR"
+            self.append_log(level, f"{'완료' if progress['success'] else '실패'}: {progress['file']}")
+
+    def _toggle_pause(self) -> None:
+        if self.control.paused:
+            self.control.resume()
+            self.pause_button.configure(text="일시 중지")
+            self.status.configure(text="백업 중...")
+        else:
+            self.control.pause()
+            self.pause_button.configure(text="재개")
+            self.status.configure(text="일시 중지됨 (현재 파일이 끝나면 멈춥니다)")
+
+    def append_log(self, level: str, message: str) -> None:
+        self.log.configure(state="normal")
+        self.log.insert("end", f"{datetime.now():%H:%M:%S}  [{level}]  {message}\n")
+        if int(self.log.index("end-1c").split(".")[0]) > 800:
+            self.log.delete("1.0", "200.0")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _finish(self, result: BackupRun) -> None:
+        self.progress.stop()
+        self.result = result
+        self.finished = True
+        self.pause_button.configure(state="disabled")
+        self.stop_button.configure(text="닫기", command=self.destroy)
+        status_messages = {
+            "Completed": "백업이 완료되었습니다.",
+            "CompletedWithErrors": "일부 파일을 복사하지 못했습니다.",
+            "Stopped": "백업을 중지했습니다.",
+            "Failed": "백업을 시작하지 못했습니다.",
+        }
+        status_color = (
+            SUCCESS if result.status == "Completed"
+            else DANGER if result.status in {"Failed", "CompletedWithErrors"}
+            else MUTED
+        )
+        self.status.configure(text=status_messages.get(result.status, result.status), fg=status_color)
+        if result.status in {"Completed", "CompletedWithErrors"}:
+            self.progress.configure(value=100)
+        location = f"백업 위치: {result.snapshot_path}" if result.snapshot_path else "백업 폴더를 만들지 못했습니다."
+        self.current_file.configure(text=location)
+        self.counts.configure(
+            text=f"복사 {result.copied_files:,}개  ·  실패 {result.failed_files:,}개  ·  "
+                 f"{_format_size(result.copied_bytes)}"
+        )
+        for error in result.errors[:100]:
+            self.append_log("ERROR", error)
+        self.append_log("INFO", f"상세 로그 저장 위치: {result.log_path}")
+
+    def _close(self) -> None:
+        if self.finished:
+            self.destroy()
+        else:
+            self.control.stop()
+            self.status.configure(text="현재 파일을 정리한 뒤 중지합니다...")
+
+
+class LogDialog(tk.Toplevel):
+    """Read-only view of a run's saved detail log and recorded errors."""
+
+    def __init__(self, parent: BackupApplication, run: BackupRun, job_name: str) -> None:
+        super().__init__(parent)
+        self.title(f"상세 로그 · {job_name}")
+        self.geometry("880x540")
+        self.minsize(680, 400)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.grab_set()
+        heading = (
+            f"{run.started_at:%Y-%m-%d %H:%M:%S}  ·  {STATUS_TEXT.get(run.status, run.status)}  ·  "
+            f"복사 {run.copied_files:,}개 / 실패 {run.failed_files:,}개"
+        )
+        tk.Label(self, text=heading, bg=BG, fg=TEXT, anchor="w", padx=14, pady=10).pack(fill="x")
+        frame = tk.Frame(self, bg=BG, padx=14)
+        frame.pack(fill="both", expand=True)
+        log = tk.Text(frame, wrap="none", state="normal", bg="white", fg=TEXT)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=log.yview)
+        log.configure(yscrollcommand=scrollbar.set)
+        try:
+            if run.log_path and os.path.isfile(run.log_path):
+                with open(run.log_path, "r", encoding="utf-8-sig") as stream:
+                    log.insert("1.0", stream.read())
+            else:
+                log.insert("1.0", "이 실행의 상세 로그 파일을 찾을 수 없습니다.\n")
+        except OSError as exception:
+            log.insert("1.0", f"상세 로그를 읽지 못했습니다: {exception}")
+        if run.errors:
+            log.insert("end", "\n--- 실행 기록의 오류 목록 ---\n" + "\n".join(run.errors))
+        log.configure(state="disabled")
+        log.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        tk.Button(
+            self, text="닫기", command=self.destroy, bg=ACCENT, fg="white",
+            relief="flat", padx=18, pady=6,
+        ).pack(anchor="e", padx=14, pady=12)
+
+
+def _format_date(value: datetime | None) -> str:
+    return value.strftime("%Y-%m-%d %H:%M") if value else "—"
+
+
+def _format_size(value: int) -> str:
+    size = float(value)
+    units = ("B", "KB", "MB", "GB", "TB")
+    unit = 0
+    while size >= 1024 and unit < len(units) - 1:
+        size /= 1024
+        unit += 1
+    return f"{size:.2f} {units[unit]}".replace(".00", "")
+

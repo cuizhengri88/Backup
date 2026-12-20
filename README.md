@@ -1,0 +1,17 @@
+# Local Share Backup
+
+이 저장소에는 같은 백업 프로그램의 C# 버전과 Python 버전이 각각 별도 폴더에 있습니다.
+
+## C# 버전
+
+- 위치: [csharp/](./csharp/)
+- 실행: `csharp\run-local.ps1`
+- 게시 및 설치 프로그램 빌드 안내: [csharp/README.md](./csharp/README.md)
+
+## Python 버전
+
+- 위치: [python/](./python/)
+- 실행: `python\run-local.bat`
+- 요구 사항과 기능 안내: [python/README.md](./python/README.md)
+
+두 버전은 `%LOCALAPPDATA%\LocalShareBackup`의 작업 데이터와 실행 기록을 공유합니다. 같은 백업 작업을 두 버전에서 동시에 실행하지 마세요.

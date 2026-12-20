@@ -1,0 +1,261 @@
+"""Snapshot copying, retry handling, and cooperative pause/stop control."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import threading
+import time as time_module
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+
+from .models import BackupJob, BackupRun
+from .storage import BackupRunLogger
+
+BUFFER_SIZE = 1024 * 1024
+RETRY_COUNT = 3
+
+
+@dataclass
+class RunControl:
+    """Thread-safe signals shared by the Tk UI and the copy worker."""
+
+    stop_event: threading.Event
+    condition: threading.Condition
+    paused: bool = False
+
+    @classmethod
+    def create(cls) -> RunControl:
+        return cls(threading.Event(), threading.Condition())
+
+    def pause(self) -> None:
+        with self.condition:
+            self.paused = True
+
+    def resume(self) -> None:
+        with self.condition:
+            self.paused = False
+            self.condition.notify_all()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.resume()
+
+    def checkpoint(self) -> None:
+        with self.condition:
+            while self.paused and not self.stop_event.is_set():
+                self.condition.wait(0.25)
+        if self.stop_event.is_set():
+            raise BackupStopped()
+
+
+class BackupStopped(Exception):
+    pass
+
+
+def run_backup(job: BackupJob, control: RunControl, report) -> BackupRun:
+    started_at = datetime.now()
+    copied_files = 0
+    copied_bytes = 0
+    errors: list[str] = []
+    snapshot_path = ""
+    try:
+        logger = BackupRunLogger(str(job.id), started_at)
+    except OSError as exception:
+        return BackupRun(
+            id=uuid4(), job_id=job.id, started_at=started_at, finished_at=datetime.now(),
+            snapshot_path="", status="Failed", failed_files=1,
+            errors=[f"상세 로그를 만들지 못했습니다: {exception}"],
+        )
+
+    try:
+        logger.write("INFO", f"백업 시작: {job.name}")
+        source = Path(job.source_path).resolve(strict=True)
+        share = Path(job.share_path)
+        if not source.is_dir():
+            raise NotADirectoryError(f"원본 폴더가 아닙니다: {source}")
+
+        job_folder = share / _safe_folder_name(job.name)
+        date_folder = job_folder / started_at.strftime("%Y-%m-%d")
+        date_folder.mkdir(parents=True, exist_ok=True)
+        snapshot = _create_snapshot_folder(date_folder, started_at)
+        snapshot.mkdir()
+        snapshot_path = str(snapshot)
+        logger.write("INFO", f"백업 폴더: {snapshot}")
+
+        # Enumerate once so progress has stable totals and links are never followed.
+        directories, files = _enumerate_source(source, errors, control)
+        total_bytes = _get_total_bytes(files, errors)
+        for error in errors:
+            logger.write("WARN", error)
+        report({"phase": "scan", "files": len(files), "bytes": total_bytes, "errors": len(errors)})
+        for directory in directories:
+            control.checkpoint()
+            (snapshot / directory.relative_to(source)).mkdir(parents=True, exist_ok=True)
+
+        for index, source_file in enumerate(files):
+            control.checkpoint()
+            relative_path = source_file.relative_to(source)
+            target_file = snapshot / relative_path
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            logger.write("INFO", f"파일 복사 시작: {relative_path}")
+            copied = False
+            for attempt in range(1, RETRY_COUNT + 1):
+                control.checkpoint()
+                try:
+                    file_bytes = _copy_file(
+                        source_file,
+                        target_file,
+                        control,
+                        lambda current, rel=relative_path, idx=index: report({
+                            "phase": "copy", "file": str(rel), "file_index": idx,
+                            "completed_files": copied_files, "total_files": len(files),
+                            "copied_bytes": copied_bytes + current, "total_bytes": total_bytes,
+                            "failed_files": len(errors),
+                        }),
+                    )
+                    copied_bytes += file_bytes
+                    copied_files += 1
+                    copied = True
+                    logger.write("INFO", f"파일 복사 완료: {relative_path} ({file_bytes:,}바이트)")
+                    break
+                except BackupStopped:
+                    raise
+                except Exception as exception:
+                    if attempt < RETRY_COUNT:
+                        logger.write("WARN", f"복사 재시도 {attempt}/{RETRY_COUNT - 1}: {relative_path} — {exception}")
+                        report({
+                            "phase": "retry",
+                            "file": str(relative_path),
+                            "attempt": attempt,
+                            "error": str(exception),
+                        })
+                        for _ in range(20):
+                            control.checkpoint()
+                            time_module.sleep(0.1)
+                    else:
+                        error = f"{relative_path}: {exception}"
+                        errors.append(error)
+                        logger.write("ERROR", f"파일 복사 실패: {error}")
+
+            report({
+                "phase": "file_done", "file": str(relative_path), "completed_files": index + 1,
+                "total_files": len(files), "copied_bytes": copied_bytes, "total_bytes": total_bytes,
+                "failed_files": len(errors), "success": copied,
+            })
+
+        status = "CompletedWithErrors" if errors else "Completed"
+        logger.write("WARN" if errors else "INFO", f"백업 종료: {status}, 성공 {copied_files:,}개, 실패 {len(errors):,}개")
+    except BackupStopped:
+        status = "Stopped"
+        logger.write("WARN", f"백업 중지: 성공 {copied_files:,}개, 실패 {len(errors):,}개")
+    except Exception as exception:
+        status = "Failed"
+        errors.append(str(exception))
+        logger.write("ERROR", f"백업 중단 오류: {exception}")
+    finally:
+        logger.close()
+
+    return BackupRun(
+        id=uuid4(), job_id=job.id, started_at=started_at, finished_at=datetime.now(),
+        snapshot_path=snapshot_path, status=status, copied_files=copied_files,
+        failed_files=len(errors), copied_bytes=copied_bytes, errors=errors, log_path=str(logger.path),
+    )
+
+
+def _enumerate_source(source: Path, errors: list[str], control: RunControl) -> tuple[list[Path], list[Path]]:
+    directories: list[Path] = []
+    files: list[Path] = []
+    pending = [source]
+    while pending:
+        control.checkpoint()
+        current = pending.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError as exception:
+            if current == source:
+                raise
+            errors.append(f"{current.relative_to(source)}: {exception}")
+            continue
+
+        for entry in entries:
+            control.checkpoint()
+            path = Path(entry.path)
+            try:
+                details = entry.stat(follow_symlinks=False)
+                reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                if entry.is_symlink() or getattr(details, "st_file_attributes", 0) & reparse_flag:
+                    errors.append(f"{path.relative_to(source)}: 링크 폴더/파일은 건너뛰었습니다.")
+                elif entry.is_dir(follow_symlinks=False):
+                    directories.append(path)
+                    pending.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(path)
+            except OSError as exception:
+                errors.append(f"{path.relative_to(source)}: {exception}")
+
+    sorted_directories = sorted(directories, key=lambda item: str(item).casefold())
+    sorted_files = sorted(files, key=lambda item: str(item).casefold())
+    return sorted_directories, sorted_files
+
+
+def _copy_file(source: Path, target: Path, control: RunControl, report) -> int:
+    """Copy to a temporary sibling, validate the source, then publish atomically."""
+    temporary = target.with_name(target.name + ".lbackup-partial")
+    before = source.stat()
+    copied = 0
+    last_reported_at = 0.0
+    try:
+        with source.open("rb") as source_stream, temporary.open("wb") as target_stream:
+            while True:
+                control.checkpoint()
+                chunk = source_stream.read(BUFFER_SIZE)
+                if not chunk:
+                    break
+                target_stream.write(chunk)
+                copied += len(chunk)
+                now = time_module.monotonic()
+                if now - last_reported_at >= 0.1 or copied == before.st_size:
+                    report(copied)
+                    last_reported_at = now
+            target_stream.flush()
+            os.fsync(target_stream.fileno())
+
+        after = source.stat()
+        if copied != before.st_size or after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns:
+            raise OSError("복사하는 동안 원본 파일이 변경되었습니다.")
+        os.utime(temporary, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(temporary, target)
+        return copied
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _get_total_bytes(files: list[Path], errors: list[str]) -> int:
+    total = 0
+    for file_path in files:
+        try:
+            total += file_path.stat().st_size
+        except OSError as exception:
+            errors.append(f"{file_path}: 파일 크기를 확인하지 못했습니다. {exception}")
+    return total
+
+
+def _create_snapshot_folder(date_folder: Path, started_at: datetime) -> Path:
+    name = started_at.strftime("%H-%M-%S")
+    candidate = date_folder / name
+    suffix = 1
+    while candidate.exists():
+        candidate = date_folder / f"{name}_{suffix:02d}"
+        suffix += 1
+    return candidate
+
+
+def _safe_folder_name(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(".")
+    return cleaned or "백업"
+
