@@ -10,7 +10,7 @@ if __package__ in {None, ""}:
     # Scheduled tasks invoke this file by path, so add the package root explicitly.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from local_share_backup.scheduler import run_scheduled_job
+from local_share_backup.scheduler import WindowsTaskScheduler, run_scheduled_job
 from local_share_backup.storage import BackupDataStore
 from local_share_backup.ui import BackupApplication
 
@@ -23,6 +23,12 @@ def main(arguments: list[str] | None = None) -> int:
         except ValueError:
             return 2
         return run_scheduled_job(BackupDataStore(), job_id)
+    if len(args) == 1 and args[0] == "--remove-scheduled-tasks":
+        store = BackupDataStore()
+        scheduler = WindowsTaskScheduler()
+        for job in store.load().jobs:
+            scheduler.remove(job.id)
+        return 0
 
     app = BackupApplication()
     app.mainloop()

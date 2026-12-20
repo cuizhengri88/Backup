@@ -32,6 +32,9 @@ Name: "desktopicon"; Description: "바탕 화면에 바로 가기 만들기"; Gr
 [Files]
 Source: "..\publish\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
+[Dirs]
+Name: "{app}\Logs"; Permissions: users-modify
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"; Tasks: desktopicon

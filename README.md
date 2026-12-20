@@ -12,6 +12,9 @@
 
 - 위치: [python/](./python/)
 - 실행: `python\run-local.bat`
+- 설치 파일 빌드: `py -3 .\python\build-installer.py`
 - 요구 사항과 기능 안내: [python/README.md](./python/README.md)
 
 두 버전은 `%LOCALAPPDATA%\LocalShareBackup`의 작업 데이터와 실행 기록을 공유합니다. 같은 백업 작업을 두 버전에서 동시에 실행하지 마세요.
+
+실행 상세 로그와 시작 오류 로그는 각 설치 폴더의 `Logs` 하위 폴더에 저장됩니다.

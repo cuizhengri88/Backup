@@ -64,9 +64,12 @@ internal static class Program
         };
     }
 
-    private static string GetDiagnosticPath() => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "LocalShareBackup", "Logs", "application.log");
+    private static string GetDiagnosticPath()
+    {
+        var now = DateTime.Now;
+        var directory = Path.Combine(AppContext.BaseDirectory, "Logs", now.ToString("yyyy"), now.ToString("MM"));
+        return Path.Combine(directory, $"application-{now:yyyy-MM-dd}.log");
+    }
 
     private static void WriteDiagnostic(string level, string message)
     {

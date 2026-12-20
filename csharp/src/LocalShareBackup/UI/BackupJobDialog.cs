@@ -42,7 +42,7 @@ public sealed class BackupJobDialog : Form
 
         var intro = new Label
         {
-            Text = "로컬 폴더를 공유 폴더의 날짜·시간별 백업 위치에 복사합니다.",
+            Text = "로컬 폴더를 대상 폴더의 날짜·시간별 백업 위치에 복사합니다.",
             Dock = DockStyle.Fill,
             ForeColor = Palette.Muted,
             TextAlign = ContentAlignment.MiddleLeft
@@ -50,7 +50,7 @@ public sealed class BackupJobDialog : Form
         layout.Controls.Add(intro, 0, 0);
         layout.Controls.Add(CreateTextField("작업 이름", _name), 0, 1);
         layout.Controls.Add(CreatePathField("로컬 원본 폴더", _source, BrowseSource), 0, 2);
-        layout.Controls.Add(CreatePathField("공유 대상 폴더", _destination, BrowseDestination), 0, 3);
+        layout.Controls.Add(CreatePathField("대상 폴더", _destination, BrowseDestination), 0, 3);
         layout.Controls.Add(CreateScheduleField(), 0, 4);
         layout.Controls.Add(BuildFooter(), 0, 5);
         Controls.Add(layout);
@@ -254,7 +254,7 @@ public sealed class BackupJobDialog : Form
     {
         using var dialog = new FolderBrowserDialog
         {
-            Description = "백업을 저장할 공유 폴더를 선택하세요.",
+            Description = "백업을 저장할 대상 폴더를 선택하세요.",
             UseDescriptionForTitle = true,
             ShowNewFolderButton = true,
             InitialDirectory = Directory.Exists(_destination.Text) ? _destination.Text : string.Empty
@@ -270,7 +270,7 @@ public sealed class BackupJobDialog : Form
         var destinationText = _destination.Text.Trim();
         if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(sourceText) || string.IsNullOrWhiteSpace(destinationText))
         {
-            ShowValidation("작업 이름, 원본 폴더, 공유 대상 폴더를 모두 입력하세요.");
+            ShowValidation("작업 이름, 원본 폴더, 대상 폴더를 모두 입력하세요.");
             return;
         }
 
@@ -282,10 +282,20 @@ public sealed class BackupJobDialog : Form
                 throw new ArgumentException("원본은 네트워크 공유가 아닌 로컬 폴더를 선택하세요.");
             if (!Directory.Exists(source))
                 throw new DirectoryNotFoundException("원본 폴더가 존재하지 않습니다.");
-            if (!destination.StartsWith(@"\\", StringComparison.Ordinal))
-                throw new ArgumentException(@"공유 대상은 \\서버\공유\폴더 형식의 네트워크 경로를 입력하세요.");
             if (!Directory.Exists(destination))
-                throw new DirectoryNotFoundException("공유 대상 폴더에 접근할 수 없습니다. 공유 경로와 권한을 확인하세요.");
+                throw new DirectoryNotFoundException("대상 폴더에 접근할 수 없습니다. 로컬 경로 또는 네트워크 공유 경로와 권한을 확인하세요.");
+            var accessProbe = Path.Combine(destination, $".local-share-backup-check-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using (new FileStream(accessProbe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                }
+            }
+            finally
+            {
+                if (File.Exists(accessProbe))
+                    File.Delete(accessProbe);
+            }
 
             var sourcePrefix = Path.EndsInDirectorySeparator(source) ? source : source + Path.DirectorySeparatorChar;
             if (string.Equals(source, destination, StringComparison.OrdinalIgnoreCase) ||

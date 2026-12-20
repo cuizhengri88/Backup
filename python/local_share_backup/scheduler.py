@@ -20,11 +20,15 @@ class WindowsTaskScheduler:
             self.remove(job.id)
             return
 
-        python_path = Path(sys.executable)
-        pythonw_path = python_path.with_name("pythonw.exe")
-        interpreter = pythonw_path if pythonw_path.exists() else python_path
-        entry_point = Path(__file__).resolve().with_name("main.py")
-        command = f'"{interpreter}" "{entry_point}" --run-job {job.id}'
+        if getattr(sys, "frozen", False):
+            # In a packaged build, the app executable is also the scheduled-job host.
+            command = f'"{sys.executable}" --run-job {job.id}'
+        else:
+            python_path = Path(sys.executable)
+            pythonw_path = python_path.with_name("pythonw.exe")
+            interpreter = pythonw_path if pythonw_path.exists() else python_path
+            entry_point = Path(__file__).resolve().with_name("main.py")
+            command = f'"{interpreter}" "{entry_point}" --run-job {job.id}'
         task_name = self._task_name(job.id)
         self._run([
             "/Create", "/F", "/SC", "DAILY",

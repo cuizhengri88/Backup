@@ -16,9 +16,19 @@ Double-click `run-local.bat`, or run:
 py -3 -m local_share_backup.main
 ```
 
-The app supports job creation, editing and deletion; daily Windows Task Scheduler runs; full timestamped snapshots; live copy progress; pause, resume and stop; run history; and detailed logs.
+The app supports job creation, editing and deletion; daily Windows Task Scheduler runs; full timestamped snapshots; live copy progress; pause, resume and stop; run history; and detailed logs. Logs are saved in the installed app folder's `Logs\\YYYY\\MM\\` directory as daily `backup-YYYY-MM-DD.log` files.
 
 The Python and C# versions share job and run data. Do not run backups from both versions at the same time, since both write to the same data file.
+
+## Build an installer
+
+On the build PC, install Python 3.10 or later, Inno Setup 6, and then run:
+
+```powershell
+py -3 .\build-installer.py
+```
+
+The script installs the build-only PyInstaller package when needed, creates a single `LocalShareBackup.exe`, and creates `dist\LocalShareBackup-Python-Setup-0.2.0-win-x64.exe`. The installed PC does not need Python, PyInstaller, or any other Python package. The generated scheduled task calls the packaged exe directly.
 
 ## Code layout
 

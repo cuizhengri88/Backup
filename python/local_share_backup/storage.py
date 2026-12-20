@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -13,6 +14,23 @@ from .models import BackupData
 def data_directory() -> Path:
     local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
     return local_app_data / "LocalShareBackup"
+
+
+def log_directory() -> Path:
+    """Store logs beside the installed app or source tree, not in user data."""
+    if getattr(sys, "frozen", False):
+        application_directory = Path(sys.executable).resolve().parent
+    else:
+        application_directory = Path(__file__).resolve().parents[1]
+    return application_directory / "Logs"
+
+
+def daily_log_path(prefix: str, timestamp: datetime | None = None) -> Path:
+    """Return ``Logs/YYYY/MM/prefix-YYYY-MM-DD.log`` and create its folders."""
+    current = timestamp or datetime.now()
+    directory = log_directory() / f"{current:%Y}" / f"{current:%m}"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / f"{prefix}-{current:%Y-%m-%d}.log"
 
 
 class BackupDataStore:
@@ -81,18 +99,12 @@ class BackupDataStore:
 
 
 class BackupRunLogger:
-    """Append a timestamped detail log for one backup run."""
+    """Append one run's entries to the daily backup log."""
 
     def __init__(self, job_id: str, started_at: datetime) -> None:
-        logs_directory = data_directory() / "Logs"
-        logs_directory.mkdir(parents=True, exist_ok=True)
-        base_name = f"{job_id.replace('-', '')}_{started_at:%Y%m%d_%H%M%S}"
-        self.path = logs_directory / f"{base_name}.log"
-        suffix = 1
-        while self.path.exists():
-            self.path = logs_directory / f"{base_name}_{suffix:02d}.log"
-            suffix += 1
-        self._stream = self.path.open("x", encoding="utf-8", newline="\n")
+        self.path = daily_log_path("backup", started_at)
+        self._stream = self.path.open("a", encoding="utf-8", newline="\n")
+        self.write("INFO", f"실행 ID: {job_id}")
 
     def write(self, level: str, message: str) -> None:
         self._stream.write(f"{datetime.now():%Y-%m-%d %H:%M:%S.%f}\t{level}\t{message}\n")

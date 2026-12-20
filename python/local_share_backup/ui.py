@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+import tempfile
 import threading
 import tkinter as tk
 from datetime import datetime, time
@@ -14,7 +15,7 @@ from uuid import UUID, uuid4
 from .backup import RunControl, run_backup
 from .models import BackupJob, BackupRun, next_daily_run
 from .scheduler import WindowsTaskScheduler
-from .storage import BackupDataStore
+from .storage import BackupDataStore, log_directory
 
 BG = "#f4f6f9"
 SIDEBAR = "#18273d"
@@ -258,7 +259,7 @@ class BackupApplication(tk.Tk):
             ("원본 처리", "원본 파일은 수정하거나 삭제하지 않습니다."),
             ("예약 실행", "Windows 작업 스케줄러에서 현재 로그인 계정으로 실행합니다."),
             ("작업 데이터", str(self.store.path)),
-            ("상세 로그", str(self.store.directory / "Logs")),
+            ("상세 로그", str(log_directory() / "YYYY" / "MM")),
         ):
             tk.Label(
                 card, text=heading, bg="white", fg=TEXT,
@@ -407,7 +408,7 @@ class JobDialog(tk.Toplevel):
         self.grab_set()
         body = tk.Frame(self, bg=BG, padx=24, pady=20)
         body.pack(fill="both", expand=True)
-        tk.Label(body, text="로컬 폴더를 공유 폴더의 날짜·시간별 백업 위치에 복사합니다.", bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 14))
+        tk.Label(body, text="로컬 폴더를 대상 폴더의 날짜·시간별 백업 위치에 복사합니다.", bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 14))
         self.name = tk.StringVar(value=existing.name if existing else "")
         self.source = tk.StringVar(value=existing.source_path if existing else "")
         self.share = tk.StringVar(value=existing.share_path if existing else "")
@@ -416,7 +417,7 @@ class JobDialog(tk.Toplevel):
         self.run_time = tk.StringVar(value=default_time)
         self._entry(body, "작업 이름", self.name)
         self._path_entry(body, "로컬 원본 폴더", self.source)
-        self._path_entry(body, "공유 대상 폴더", self.share)
+        self._path_entry(body, "대상 폴더", self.share)
         schedule_row = tk.Frame(body, bg=BG)
         schedule_row.pack(fill="x", pady=(8, 16))
         tk.Checkbutton(schedule_row, text="매일 지정 시각에 자동 백업", variable=self.schedule, bg=BG, fg=TEXT,
@@ -464,15 +465,30 @@ class JobDialog(tk.Toplevel):
         source_text = self.source.get().strip()
         share_text = self.share.get().strip()
         if not name or not source_text or not share_text:
-            messagebox.showwarning("입력 확인", "작업 이름, 원본 폴더, 공유 대상 폴더를 모두 입력하세요.", parent=self)
+            messagebox.showwarning("입력 확인", "작업 이름, 원본 폴더, 대상 폴더를 모두 입력하세요.", parent=self)
             return
         source = os.path.abspath(source_text)
         share = os.path.abspath(share_text)
         if source.startswith("\\\\") or not os.path.isdir(source):
             messagebox.showwarning("원본 폴더 확인", "원본은 존재하는 로컬 폴더를 선택하세요.", parent=self)
             return
-        if not share.startswith("\\\\") or not os.path.isdir(share):
-            messagebox.showwarning("공유 폴더 확인", "공유 대상은 접근 가능한 \\\\서버\\공유 형식의 경로를 입력하세요.", parent=self)
+        if not os.path.isdir(share):
+            messagebox.showwarning(
+                "대상 폴더 확인",
+                "대상 폴더에 접근할 수 없습니다. 로컬 폴더 또는 인증된 네트워크 공유 경로와 권한을 확인하세요.",
+                parent=self,
+            )
+            return
+        try:
+            with tempfile.NamedTemporaryFile(dir=share, prefix=".local-share-backup-check-", delete=False) as probe:
+                probe_path = probe.name
+            os.unlink(probe_path)
+        except OSError as exception:
+            messagebox.showwarning(
+                "대상 폴더 권한 확인",
+                f"대상 폴더는 보이지만 백업 파일을 만들 권한이 없습니다.\n{exception}",
+                parent=self,
+            )
             return
         source_prefix = os.path.normcase(os.path.join(source, ""))
         if os.path.normcase(share) == os.path.normcase(source) or os.path.normcase(share).startswith(source_prefix):

@@ -48,7 +48,7 @@ The current publish target is **Windows x64**. Confirm that the target is Window
    Get-FileHash .\LocalShareBackup.exe -Algorithm SHA256
    ```
 
-5. After an attempted launch, check `%LOCALAPPDATA%\LocalShareBackup\Logs\application.log`. Startup exceptions and UI errors are recorded there. If that log is not created, Windows may have blocked the executable before the app started; check Windows Security protection history and Event Viewer → Windows Logs → Application for the matching time.
+5. After an attempted launch, check the installed app folder's `Logs\yyyy\MM\application-yyyy-MM-dd.log`. Startup exceptions and UI errors are recorded there. Backup entries are appended to `backup-yyyy-MM-dd.log` in the same folder.
 
 The app does not yet have a code-signing certificate, so SmartScreen or organization policy can treat the exe as unknown. A code signature can improve publisher identification, but it does not override an organization's execution policy.
 
@@ -80,7 +80,7 @@ The script publishes the app and creates `installer-output\LocalShareBackup-Setu
 - Register a daily run time with Windows Task Scheduler; the user must be logged in and the PC must be on and awake. Missed runs are skipped until the next day.
 - Show live progress, file counts, bytes copied, transfer speed, current file, and recent details
 - Save per-run detailed logs and view them later from run history
-- Write startup and unexpected error diagnostics to `%LOCALAPPDATA%\LocalShareBackup\Logs\application.log`
+- Write startup and unexpected error diagnostics to the installed app folder's `Logs\yyyy\MM\application-yyyy-MM-dd.log`
 
 See [개발_현황.md](./개발_현황.md) for implemented features, current limitations, data locations, and next development candidates.
 
