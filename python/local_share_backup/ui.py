@@ -48,6 +48,7 @@ class BackupApplication(tk.Tk):
         self.scheduler = WindowsTaskScheduler()
         self.data = self.store.load()
         self.current_page = "대시보드"
+        self.active_job_ids: set[UUID] = set()
         self.jobs_tree: ttk.Treeview | None = None
         self.history_tree: ttk.Treeview | None = None
         self.nav_buttons: dict[str, tk.Button] = {}
@@ -66,6 +67,7 @@ class BackupApplication(tk.Tk):
         self._configure_styles()
         self._build_shell()
         self.navigate("대시보드")
+        self.after(400, self._resume_interrupted_backup)
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self)
@@ -127,7 +129,7 @@ class BackupApplication(tk.Tk):
         self.minimize_button = tk.Button(
             header, text="최소화", bg="white", fg=TEXT, activebackground="#e9eff7",
             relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=10, pady=5, cursor="hand2", command=self.iconify,
+            padx=10, pady=5, cursor="hand2", command=lambda: self.after_idle(lambda: self.state("iconic")),
         )
         self.minimize_button.pack(side="right", pady=16, padx=(6, 0))
         self.new_job_button = tk.Button(
@@ -308,16 +310,44 @@ class BackupApplication(tk.Tk):
         if job is None:
             messagebox.showinfo("작업 선택", "실행할 백업 작업을 선택하세요.", parent=self)
             return
-        run_dialog = BackupRunDialog(self, job)
+        if job.id in self.active_job_ids:
+            messagebox.showinfo("백업 실행 중", "이 작업은 이미 실행 중입니다.", parent=self)
+            return
+
+        self._run_job(job)
+
+    def _run_job(self, job: BackupJob, resume_checkpoint: dict | None = None) -> None:
+        if job.id in self.active_job_ids:
+            return
+        self.active_job_ids.add(job.id)
+        run_dialog = BackupRunDialog(self, job, resume_checkpoint)
         self.wait_window(run_dialog)
+        self.active_job_ids.discard(job.id)
         if run_dialog.result:
             result = run_dialog.result
-            self.data.runs.append(result)
+            existing_index = next(
+                (index for index, run in enumerate(self.data.runs) if run.id == result.id),
+                None,
+            )
+            if existing_index is None:
+                self.data.runs.append(result)
+            else:
+                self.data.runs[existing_index] = result
             job.last_run_at = result.started_at
             job.last_run_status = result.status
             if job.schedule_enabled and job.daily_run_time:
                 job.next_run_at = next_daily_run(job.daily_run_time)
             self._save_and_refresh(self.current_page)
+
+    def _resume_interrupted_backup(self) -> None:
+        checkpoint = next(iter(self.store.load_checkpoints()), None)
+        if checkpoint is None:
+            return
+        job = next((item for item in self.data.jobs if str(item.id) == checkpoint.get("job_id")), None)
+        if job is None:
+            self.store.delete_checkpoint(checkpoint.get("run_id", ""))
+            return
+        self._run_job(job, checkpoint)
 
     def _selected_job(self) -> BackupJob | None:
         if self.jobs_tree is None or not self.jobs_tree.selection():
@@ -544,9 +574,10 @@ class JobDialog(tk.Toplevel):
 class BackupRunDialog(tk.Toplevel):
     """Keep Tk widgets on the UI thread while the backup runs in a worker."""
 
-    def __init__(self, parent: BackupApplication, job: BackupJob) -> None:
+    def __init__(self, parent: BackupApplication, job: BackupJob, resume_checkpoint: dict | None = None) -> None:
         super().__init__(parent)
         self.job = job
+        self.resume_checkpoint = resume_checkpoint
         self.control = RunControl.create()
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.result: BackupRun | None = None
@@ -559,12 +590,11 @@ class BackupRunDialog(tk.Toplevel):
         self.resizable(True, True)
         self.minsize(560, 350)
         self.configure(bg=BG)
-        self.transient(parent)
-        self.grab_set()
         self.protocol("WM_DELETE_WINDOW", self._close)
         body = tk.Frame(self, bg=BG, padx=16, pady=12)
         body.pack(fill="both", expand=True)
-        self.status = tk.Label(body, text="백업 준비 중...", bg=BG, fg=TEXT, font=("Malgun Gothic", 11, "bold"))
+        initial_status = "중단된 백업 이어서 실행 중..." if resume_checkpoint else "백업 준비 중..."
+        self.status = tk.Label(body, text=initial_status, bg=BG, fg=TEXT, font=("Malgun Gothic", 11, "bold"))
         self.status.pack(anchor="w", pady=(0, 7))
         self.progress = ttk.Progressbar(body, mode="indeterminate", maximum=100)
         self.progress.pack(fill="x", pady=(0, 8))
@@ -586,19 +616,41 @@ class BackupRunDialog(tk.Toplevel):
         scrollbar.pack(side="right", fill="y")
         footer = tk.Frame(body, bg=BG)
         footer.pack(fill="x", pady=(8, 0))
-        self.minimize_button = BackupApplication._button(footer, "최소화", self.iconify)
+        self.minimize_button = BackupApplication._button(
+            footer, "최소화", lambda: self.after_idle(lambda: self.state("iconic"))
+        )
         self.minimize_button.pack(side="right", padx=(8, 0))
         self.stop_button = BackupApplication._button(footer, "중지", self.control.stop)
         self.stop_button.pack(side="right", padx=(8, 0))
         self.pause_button = BackupApplication._button(footer, "일시 중지", self._toggle_pause, primary=True)
         self.pause_button.pack(side="right")
 
+        self._center_over_parent(parent)
         threading.Thread(target=self._worker, daemon=True).start()
         self.after(100, self._poll)
 
+    def _center_over_parent(self, parent: BackupApplication) -> None:
+        """Place the progress window in the visible area around its main window."""
+        parent.update_idletasks()
+        self.update_idletasks()
+        width = self.winfo_width()
+        height = self.winfo_height()
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        left = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
+        top = parent.winfo_rooty() + (parent.winfo_height() - height) // 2
+        left = max(0, min(left, screen_width - width))
+        top = max(0, min(top, screen_height - height))
+        self.geometry(f"{width}x{height}+{left}+{top}")
+
     def _worker(self) -> None:
         # Queue events so the worker never touches Tk widgets directly.
-        result = run_backup(self.job, self.control, lambda progress: self.events.put(("progress", progress)))
+        result = run_backup(
+            self.job,
+            self.control,
+            lambda progress: self.events.put(("progress", progress)),
+            self.resume_checkpoint,
+        )
         self.events.put(("done", result))
 
     def _poll(self) -> None:

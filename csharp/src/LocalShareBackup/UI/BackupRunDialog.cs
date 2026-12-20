@@ -1,6 +1,7 @@
 using LocalShareBackup.Models;
 using LocalShareBackup.Services;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace LocalShareBackup.UI;
 
@@ -8,6 +9,7 @@ public sealed class BackupRunDialog : Form
 {
     private readonly BackupJob _job;
     private readonly IBackupRunner _runner;
+    private readonly BackupRunCheckpoint? _resumeCheckpoint;
     private readonly BackupRunControl _control = new();
     private readonly Label _status = new();
     private readonly Label _currentFile = new();
@@ -25,10 +27,11 @@ public sealed class BackupRunDialog : Form
 
     public BackupRun? Result { get; private set; }
 
-    public BackupRunDialog(BackupJob job, IBackupRunner runner)
+    public BackupRunDialog(BackupJob job, IBackupRunner runner, BackupRunCheckpoint? resumeCheckpoint = null)
     {
         _job = job;
         _runner = runner;
+        _resumeCheckpoint = resumeCheckpoint;
         Text = $"백업 실행 · {job.Name}";
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -63,7 +66,7 @@ public sealed class BackupRunDialog : Form
         outer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         outer.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
 
-        _status.Text = "백업 준비 중...";
+        _status.Text = _resumeCheckpoint is null ? "백업 준비 중..." : "중단된 백업 이어서 실행 중...";
         _status.Dock = DockStyle.Fill;
         _status.Font = new Font("맑은 고딕", 11, FontStyle.Bold);
         _status.ForeColor = Palette.Text;
@@ -132,7 +135,7 @@ public sealed class BackupRunDialog : Form
         _minimizeButton.BackColor = Color.White;
         _minimizeButton.ForeColor = Palette.Text;
         _minimizeButton.FlatAppearance.BorderColor = Palette.Border;
-        _minimizeButton.Click += (_, _) => WindowState = FormWindowState.Minimized;
+        _minimizeButton.Click += (_, _) => MinimizeWindow();
         _stopButton.Text = "중지";
         _stopButton.Size = new Size(82, 36);
         _stopButton.FlatStyle = FlatStyle.Flat;
@@ -161,7 +164,8 @@ public sealed class BackupRunDialog : Form
         try
         {
             var progress = new Progress<BackupProgress>(UpdateProgress);
-            result = await _runner.RunAsync(_job, _control, progress);
+            result = await _runner.RunAsync(
+                _job, _control, progress, resumeCheckpoint: _resumeCheckpoint);
             Result = result;
             _status.Text = result.Status switch
             {
@@ -298,6 +302,17 @@ public sealed class BackupRunDialog : Form
         _closeWhenFinished = true;
         StopRun();
     }
+
+    private void MinimizeWindow()
+    {
+        WindowState = FormWindowState.Minimized;
+        ShowWindow(Handle, SwMinimize);
+    }
+
+    private const int SwMinimize = 6;
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr windowHandle, int command);
 
     private static string FormatSize(long bytes)
     {

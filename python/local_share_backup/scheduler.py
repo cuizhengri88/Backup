@@ -75,8 +75,16 @@ def run_scheduled_job(data_store: BackupDataStore, job_id: UUID) -> int:
 
     from .backup import RunControl, run_backup
 
-    result = run_backup(job, RunControl.create(), lambda _progress: None)
-    data.runs.append(result)
+    checkpoint = next(
+        (item for item in data_store.load_checkpoints() if item.get("job_id") == str(job.id)),
+        None,
+    )
+    result = run_backup(job, RunControl.create(), lambda _progress: None, checkpoint)
+    existing_index = next((index for index, run in enumerate(data.runs) if run.id == result.id), None)
+    if existing_index is None:
+        data.runs.append(result)
+    else:
+        data.runs[existing_index] = result
     job.last_run_at = result.started_at
     job.last_run_status = result.status
     if job.daily_run_time:

@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .models import BackupJob, BackupRun
-from .storage import BackupRunLogger
+from .storage import BackupDataStore, BackupRunLogger
 
 BUFFER_SIZE = 1024 * 1024
 RETRY_COUNT = 3
@@ -56,8 +56,12 @@ class BackupStopped(Exception):
     pass
 
 
-def run_backup(job: BackupJob, control: RunControl, report) -> BackupRun:
-    started_at = datetime.now()
+def run_backup(job: BackupJob, control: RunControl, report, resume_checkpoint: dict | None = None) -> BackupRun:
+    started_at = (
+        datetime.fromisoformat(resume_checkpoint["started_at"])
+        if resume_checkpoint else datetime.now()
+    )
+    run_id = UUID(resume_checkpoint["run_id"]) if resume_checkpoint else uuid4()
     copied_files = 0
     copied_bytes = 0
     errors: list[str] = []
@@ -78,17 +82,44 @@ def run_backup(job: BackupJob, control: RunControl, report) -> BackupRun:
         if not os.path.isdir(_io_path(source)):
             raise NotADirectoryError(f"원본 폴더가 아닙니다: {source}")
 
-        job_folder = share / _safe_folder_name(job.name)
-        date_folder = job_folder / started_at.strftime("%Y-%m-%d")
-        os.makedirs(_io_path(date_folder), exist_ok=True)
-        snapshot = _create_snapshot_folder(date_folder, started_at)
-        os.mkdir(_io_path(snapshot))
+        if resume_checkpoint:
+            if str(job.id) != resume_checkpoint["job_id"]:
+                raise ValueError("저장된 이어하기 정보와 백업 작업이 일치하지 않습니다.")
+            snapshot = Path(resume_checkpoint["snapshot_path"])
+            if not os.path.isdir(_io_path(snapshot)):
+                raise FileNotFoundError(f"이어서 저장할 백업 폴더를 찾을 수 없습니다: {snapshot}")
+            directories = [Path(item) for item in resume_checkpoint["directories"]]
+            files = [Path(item) for item in resume_checkpoint["files"]]
+            total_bytes = int(resume_checkpoint["total_bytes"])
+            errors.extend(resume_checkpoint.get("scan_errors", []))
+            logger.write("INFO", f"중단된 백업 이어하기: {snapshot}")
+        else:
+            job_folder = share / _safe_folder_name(job.name)
+            date_folder = job_folder / started_at.strftime("%Y-%m-%d")
+            os.makedirs(_io_path(date_folder), exist_ok=True)
+            snapshot = _create_snapshot_folder(date_folder, started_at)
+            os.mkdir(_io_path(snapshot))
+            directories, files = [], []
+            total_bytes = 0
         snapshot_path = str(snapshot)
         logger.write("INFO", f"백업 폴더: {snapshot}")
 
-        # Enumerate once so progress has stable totals and links are never followed.
-        directories, files = _enumerate_source(source, errors, control)
-        total_bytes = _get_total_bytes(files, errors)
+        if not resume_checkpoint:
+            # Save the source manifest so a restarted app can continue this snapshot.
+            directories, files = _enumerate_source(source, errors, control)
+            total_bytes = _get_total_bytes(files, errors)
+            resume_checkpoint = {
+                "job_id": str(job.id),
+                "run_id": str(run_id),
+                "started_at": started_at.isoformat(timespec="microseconds"),
+                "snapshot_path": str(snapshot),
+                "source_path": str(source),
+                "directories": [str(item) for item in directories],
+                "files": [str(item) for item in files],
+                "total_bytes": total_bytes,
+                "scan_errors": errors.copy(),
+            }
+        BackupDataStore().save_checkpoint(resume_checkpoint)
         for error in errors:
             logger.write("WARN", error)
         report({"phase": "scan", "files": len(files), "bytes": total_bytes, "errors": len(errors)})
@@ -102,6 +133,15 @@ def run_backup(job: BackupJob, control: RunControl, report) -> BackupRun:
             relative_path = source_file.relative_to(source)
             target_file = snapshot / relative_path
             os.makedirs(_io_path(target_file.parent), exist_ok=True)
+            if _is_completed_copy(source_file, target_file):
+                copied_files += 1
+                copied_bytes += os.stat(_io_path(source_file)).st_size
+                report({
+                    "phase": "file_done", "file": str(relative_path), "completed_files": index + 1,
+                    "total_files": len(files), "copied_bytes": copied_bytes, "total_bytes": total_bytes,
+                    "failed_files": len(errors), "success": True, "resumed": True,
+                })
+                continue
             logger.write("INFO", f"파일 복사 시작: {relative_path}")
             copied = False
             for attempt in range(1, RETRY_COUNT + 1):
@@ -150,6 +190,8 @@ def run_backup(job: BackupJob, control: RunControl, report) -> BackupRun:
 
         status = "CompletedWithErrors" if errors else "Completed"
         logger.write("WARN" if errors else "INFO", f"백업 종료: {status}, 성공 {copied_files:,}개, 실패 {len(errors):,}개")
+        if status in {"Completed", "CompletedWithErrors"}:
+            BackupDataStore().delete_checkpoint(str(run_id))
     except BackupStopped:
         status = "Stopped"
         logger.write("WARN", f"백업 중지: 성공 {copied_files:,}개, 실패 {len(errors):,}개")
@@ -161,7 +203,7 @@ def run_backup(job: BackupJob, control: RunControl, report) -> BackupRun:
         logger.close()
 
     return BackupRun(
-        id=uuid4(), job_id=job.id, started_at=started_at, finished_at=datetime.now(),
+        id=run_id, job_id=job.id, started_at=started_at, finished_at=datetime.now(),
         snapshot_path=snapshot_path, status=status, copied_files=copied_files,
         failed_files=len(errors), copied_bytes=copied_bytes, errors=errors, log_path=str(logger.path),
     )
@@ -245,6 +287,19 @@ def _get_total_bytes(files: list[Path], errors: list[str]) -> int:
         except OSError as exception:
             errors.append(f"{file_path}: 파일 크기를 확인하지 못했습니다. {exception}")
     return total
+
+
+def _is_completed_copy(source: Path, target: Path) -> bool:
+    """Skip only atomically committed files that still match the source."""
+    try:
+        source_info = os.stat(_io_path(source))
+        target_info = os.stat(_io_path(target))
+    except OSError:
+        return False
+    return (
+        source_info.st_size == target_info.st_size
+        and source_info.st_mtime_ns == target_info.st_mtime_ns
+    )
 
 
 def _create_snapshot_folder(date_folder: Path, started_at: datetime) -> Path:

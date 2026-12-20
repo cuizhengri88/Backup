@@ -34,6 +34,7 @@ Source: "..\publish\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Dirs]
 Name: "{app}\Logs"; Permissions: users-modify
+Name: "{app}\Data"; Permissions: users-modify; Flags: uninsneveruninstall
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"

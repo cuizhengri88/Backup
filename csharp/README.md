@@ -74,7 +74,7 @@ The script publishes the app and creates `installer-output\LocalShareBackup-Setu
 
 - Compact dashboard and navigation for jobs, history, and settings
 - Create, edit, and delete backup jobs
-- Save job settings and run history under `%LOCALAPPDATA%\LocalShareBackup`
+- Save job settings, run history, and restart checkpoints in the installed app folder's `Data` directory; existing settings are imported from `%LOCALAPPDATA%\LocalShareBackup` on first launch
 - Manually copy a local folder to a network share
 - Store each run as a full snapshot in `share\job-name\yyyy-MM-dd\HH-mm-ss`
 - Pause, resume, and stop a running backup
@@ -82,6 +82,7 @@ The script publishes the app and creates `installer-output\LocalShareBackup-Setu
 - Register a daily run time with Windows Task Scheduler; the user must be logged in and the PC must be on and awake. Missed runs are skipped until the next day.
 - Show live progress, file counts, bytes copied, transfer speed, current file, and recent details
 - Minimize the app or backup progress window while a backup continues in the background
+- Resume interrupted backups on the next launch from a file-level checkpoint
 - Save per-run detailed logs and view them later from run history
 - Write startup and unexpected error diagnostics to the installed app folder's `Logs\yyyy\MM\application-yyyy-MM-dd.log`
 

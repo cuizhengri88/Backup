@@ -8,7 +8,8 @@ public interface IBackupRunner
         BackupJob job,
         BackupRunControl control,
         IProgress<BackupProgress>? progress,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        BackupRunCheckpoint? resumeCheckpoint = null);
 }
 
 public sealed record BackupProgress(

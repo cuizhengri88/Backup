@@ -15,6 +15,6 @@
 - 설치 파일 빌드: `py -3 .\python\build-installer.py`
 - 요구 사항과 기능 안내: [python/README.md](./python/README.md)
 
-두 버전은 `%LOCALAPPDATA%\LocalShareBackup`의 작업 데이터와 실행 기록을 공유합니다. 같은 백업 작업을 두 버전에서 동시에 실행하지 마세요.
+각 버전은 자체 설치 폴더의 `Data`에 작업 데이터, 실행 기록, 이어하기 체크포인트를 저장합니다. 이전 `%LOCALAPPDATA%\LocalShareBackup` 데이터가 있으면 첫 실행 때 가져옵니다.
 
 실행 상세 로그와 시작 오류 로그는 각 설치 폴더의 `Logs` 하위 폴더에 저장됩니다.

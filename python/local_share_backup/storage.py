@@ -12,17 +12,19 @@ from .models import BackupData
 
 
 def data_directory() -> Path:
-    local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-    return local_app_data / "LocalShareBackup"
+    return application_directory() / "Data"
+
+
+def application_directory() -> Path:
+    """Return the installed executable folder or the Python project folder."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
 
 
 def log_directory() -> Path:
     """Store logs beside the installed app or source tree, not in user data."""
-    if getattr(sys, "frozen", False):
-        application_directory = Path(sys.executable).resolve().parent
-    else:
-        application_directory = Path(__file__).resolve().parents[1]
-    return application_directory / "Logs"
+    return application_directory() / "Logs"
 
 
 def daily_log_path(prefix: str, timestamp: datetime | None = None) -> Path:
@@ -34,12 +36,17 @@ def daily_log_path(prefix: str, timestamp: datetime | None = None) -> Path:
 
 
 class BackupDataStore:
-    """Read and atomically replace the data file used by both app versions."""
+    """Read and atomically replace installed-app settings and run history."""
 
     def __init__(self) -> None:
         self.directory = data_directory()
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "backup-data.json"
+        legacy_directory = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "LocalShareBackup"
+        legacy_path = legacy_directory / self.path.name
+        if not self.path.exists() and legacy_path.is_file():
+            self.path.write_bytes(legacy_path.read_bytes())
+        self.checkpoint_directory = self.directory / "Checkpoints"
 
     def load(self) -> BackupData:
         if not self.path.exists():
@@ -96,6 +103,39 @@ class BackupDataStore:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary_path, self.path)
+
+    def save_checkpoint(self, checkpoint: dict) -> Path:
+        """Persist one run's restart data atomically after a file is committed."""
+        self.checkpoint_directory.mkdir(parents=True, exist_ok=True)
+        checkpoint_path = self.checkpoint_directory / f"{checkpoint['run_id']}.json"
+        temporary_path = checkpoint_path.with_suffix(".json.tmp")
+        with temporary_path.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump(checkpoint, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, checkpoint_path)
+        return checkpoint_path
+
+    def load_checkpoints(self) -> list[dict]:
+        if not self.checkpoint_directory.exists():
+            return []
+        checkpoints = []
+        for checkpoint_path in self.checkpoint_directory.glob("*.json"):
+            try:
+                with checkpoint_path.open("r", encoding="utf-8-sig") as stream:
+                    value = json.load(stream)
+                if isinstance(value, dict):
+                    checkpoints.append(value)
+            except (OSError, json.JSONDecodeError):
+                continue
+        return sorted(checkpoints, key=lambda item: item.get("started_at", ""))
+
+    def delete_checkpoint(self, run_id: str) -> None:
+        checkpoint_path = self.checkpoint_directory / f"{run_id}.json"
+        try:
+            checkpoint_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 class BackupRunLogger:

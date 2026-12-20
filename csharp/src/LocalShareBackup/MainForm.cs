@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using LocalShareBackup.Models;
 using LocalShareBackup.Services;
 using LocalShareBackup.UI;
@@ -16,6 +17,7 @@ public sealed class MainForm : Form
     private readonly Label _pageSubtitle = new();
     private readonly Button _newJobButton = new();
     private readonly Dictionary<AppPage, Button> _navigationButtons = [];
+    private readonly HashSet<Guid> _activeJobIds = [];
     private BackupData _data;
     private AppPage _currentPage;
     private DataGridView? _jobsGrid;
@@ -37,6 +39,7 @@ public sealed class MainForm : Form
 
         BuildShell();
         Navigate(AppPage.Dashboard);
+        Shown += (_, _) => ResumeInterruptedBackup();
     }
 
     private void BuildShell()
@@ -192,7 +195,7 @@ public sealed class MainForm : Form
         var minimizeButton = CreateButton("최소화", 82);
         minimizeButton.Location = new Point(header.ClientSize.Width - minimizeButton.Width, 20);
         minimizeButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        minimizeButton.Click += (_, _) => WindowState = FormWindowState.Minimized;
+        minimizeButton.Click += (_, _) => MinimizeWindow();
 
         _newJobButton.Location = new Point(minimizeButton.Left - _newJobButton.Width - 8, 20);
         header.Resize += (_, _) =>
@@ -589,7 +592,7 @@ public sealed class MainForm : Form
         SaveAndRefresh(AppPage.Jobs, removedScheduleId: selected.Id);
     }
 
-    private async void RunSelectedJob()
+    private void RunSelectedJob()
     {
         var selected = SelectedJob();
         if (selected is null)
@@ -598,20 +601,83 @@ public sealed class MainForm : Form
             return;
         }
 
-        using var dialog = new BackupRunDialog(selected, _runner);
-        dialog.ShowDialog(this);
-        if (dialog.Result is null)
+        if (_activeJobIds.Contains(selected.Id))
+        {
+            ShowMessage("이 백업 작업은 이미 실행 중입니다.");
+            return;
+        }
+
+        ShowBackupRun(selected);
+    }
+
+    private void ShowBackupRun(BackupJob selected, BackupRunCheckpoint? checkpoint = null)
+    {
+        if (!_activeJobIds.Add(selected.Id))
             return;
 
-        var run = dialog.Result;
-        _data.Runs.Add(run);
+        var dialog = new BackupRunDialog(selected, _runner, checkpoint)
+        {
+            StartPosition = FormStartPosition.Manual
+        };
+        var workingArea = Screen.FromControl(this).WorkingArea;
+        var left = Left + (Width - dialog.Width) / 2;
+        var top = Top + (Height - dialog.Height) / 2;
+        dialog.Location = new Point(
+            Math.Clamp(left, workingArea.Left, workingArea.Right - dialog.Width),
+            Math.Clamp(top, workingArea.Top, workingArea.Bottom - dialog.Height));
+        dialog.FormClosed += async (_, _) =>
+        {
+            _activeJobIds.Remove(selected.Id);
+            await SaveRunResultAsync(selected, dialog.Result);
+        };
+        dialog.Show();
+    }
+
+    private void ResumeInterruptedBackup()
+    {
+        var checkpoint = _store.LoadCheckpoints().FirstOrDefault();
+        if (checkpoint is null)
+            return;
+        var job = _data.Jobs.FirstOrDefault(item => item.Id == checkpoint.JobId);
+        if (job is null)
+        {
+            _store.DeleteCheckpoint(checkpoint.RunId);
+            return;
+        }
+        ShowBackupRun(job, checkpoint);
+    }
+
+    private void MinimizeWindow()
+    {
+        WindowState = FormWindowState.Minimized;
+        NativeMethods.ShowWindow(Handle, NativeMethods.SwMinimize);
+    }
+
+    private static class NativeMethods
+    {
+        public const int SwMinimize = 6;
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr windowHandle, int command);
+    }
+
+    private async Task SaveRunResultAsync(BackupJob selected, BackupRun? result)
+    {
+        if (result is null)
+            return;
+
+        var existingRunIndex = _data.Runs.FindIndex(run => run.Id == result.Id);
+        if (existingRunIndex < 0)
+            _data.Runs.Add(result);
+        else
+            _data.Runs[existingRunIndex] = result;
         var index = _data.Jobs.FindIndex(job => job.Id == selected.Id);
         if (index >= 0)
         {
             _data.Jobs[index] = _data.Jobs[index] with
             {
-                LastRunAt = run.StartedAt,
-                LastRunStatus = run.Status,
+                LastRunAt = result.StartedAt,
+                LastRunStatus = result.Status,
                 NextRunAt = GetNextRun(selected.ScheduleEnabled, selected.DailyRunTime, DateTime.Now)
             };
         }
